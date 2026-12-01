@@ -10,6 +10,7 @@ import {
   type RoommateOrderItem,
   type SessionFinancialSummary,
   type SessionStatus,
+  type SupervisorStudentEditDraft,
   type SyrianMenuOption,
 } from '../types/orders.ts';
 import {
@@ -18,6 +19,7 @@ import {
   hasDangerousInjectionPayload,
   toEnglishDigits,
   isArabicOnlyStudentName,
+  isReservedPlaceholderName,
 } from './emailOtpService.ts';
 
 /**
@@ -222,12 +224,15 @@ export function aggregateOrdersForMaster(orders: RoommateOrderItem[]): MasterAgg
     });
   }
 
-  // Sort by highest total quantity first so the Master sees bulk items at the top
+  // Sort unpurchased first, then strictly: Sandwiches (cheapest -> most expensive), then Sauces/Extras (cheapest -> most expensive)
   return aggregated.sort((a, b) => {
     if (a.allPurchased !== b.allPurchased) {
       return a.allPurchased ? 1 : -1;
     }
-    return b.totalQuantity - a.totalQuantity;
+    return compareOrderItemsBySectionAndPrice(
+      { itemName: a.displayName, unitPrice: a.unitPrice },
+      { itemName: b.displayName, unitPrice: b.unitPrice }
+    );
   });
 }
 
@@ -279,7 +284,9 @@ export function calculateRoommateSummaries(
 
     itemsSubtotal = Math.round(itemsSubtotal * 100) / 100;
     cashPaidAmount = Math.round(cashPaidAmount * 100) / 100;
-    const totalRequired = Math.round((itemsSubtotal + deliverySharePerPerson) * 100) / 100;
+    const isExemptFromDelivery = items.some((i) => Boolean(i.isDeliveryExempt));
+    const studentDeliveryShare = isExemptFromDelivery ? 0 : deliverySharePerPerson;
+    const totalRequired = Math.round((itemsSubtotal + studentDeliveryShare) * 100) / 100;
 
     const primaryMethod: PaymentMethod = hasCashMethod ? 'cash' : first.paymentMethod;
     // A student's order is ONLY considered paid/settled ("خالص") after the Master explicitly marks isPaid = true
@@ -287,10 +294,16 @@ export function calculateRoommateSummaries(
     const isFullyPaid = allItemsMarkedPaid;
     const isDelivered = items.length > 0 && items.every((i) => Boolean(i.isDelivered));
 
-    const changeDue =
-      !isFullyPaid && primaryMethod === 'cash'
+    // Change (الباقي) stays tracked independently even AFTER the Supervisor marks isPaid = true,
+    // until change is explicitly returned (cashPaidAmount adjusted to totalRequired or isChangeReturned = true).
+    const allItemsChangeReturned =
+      items.length > 0 && items.every((i) => Boolean(i.isChangeReturned));
+    const rawChangeDue =
+      primaryMethod === 'cash'
         ? Math.max(0, Math.round((cashPaidAmount - totalRequired) * 100) / 100)
         : 0;
+    const changeDue = allItemsChangeReturned ? 0 : rawChangeDue;
+    const isChangeReturned = changeDue === 0;
 
     const remainingUnpaid = isFullyPaid ? 0 : totalRequired;
 
@@ -300,13 +313,14 @@ export function calculateRoommateSummaries(
       orderIds: items.map((i) => i.id),
       itemsCount,
       itemsSubtotal,
-      deliveryShare: deliverySharePerPerson,
+      deliveryShare: studentDeliveryShare,
       totalRequired,
       paymentMethod: primaryMethod,
       cashPaidAmount,
       changeDue,
       remainingUnpaid,
       isFullyPaid,
+      isChangeReturned,
       isDelivered,
       items,
     });
@@ -316,7 +330,8 @@ export function calculateRoommateSummaries(
 }
 
 /**
- * Computes overall session totals, total cash actually collected by the Master, change due, and unpaid amount.
+ * Computes overall session totals, total cash actually collected by the Master,
+ * total digital (Vodafone Cash) collected, change due, and unpaid amount.
  */
 export function calculateSessionFinancials(
   orders: RoommateOrderItem[],
@@ -346,12 +361,27 @@ export function calculateSessionFinancials(
   }
 
   let totalCashCollected = 0;
+  let totalDigitalCollected = 0;
+  let unpaidCashAmount = 0;
+  let unpaidDigitalAmount = 0;
+  let totalDeliveryCollected = 0;
   let totalChangeToReturn = 0;
   let totalUnpaid = 0;
 
   for (const r of roommateSummaries) {
-    if (r.isFullyPaid && r.paymentMethod === 'cash') {
-      totalCashCollected += r.totalRequired;
+    if (r.isFullyPaid) {
+      totalDeliveryCollected += r.deliveryShare;
+      if (r.paymentMethod === 'cash') {
+        totalCashCollected += r.totalRequired;
+      } else {
+        totalDigitalCollected += r.totalRequired;
+      }
+    } else if (r.remainingUnpaid > 0) {
+      if (r.paymentMethod === 'cash') {
+        unpaidCashAmount += r.remainingUnpaid;
+      } else {
+        unpaidDigitalAmount += r.remainingUnpaid;
+      }
     }
     totalChangeToReturn += r.changeDue;
     totalUnpaid += r.remainingUnpaid;
@@ -373,6 +403,11 @@ export function calculateSessionFinancials(
     totalCashOrdersAmount: Math.round(totalCashOrdersAmount * 100) / 100,
     totalDigitalOrdersAmount: Math.round(totalDigitalOrdersAmount * 100) / 100,
     totalCashCollected: Math.round(totalCashCollected * 100) / 100,
+    totalDigitalCollected: Math.round(totalDigitalCollected * 100) / 100,
+    unpaidCashAmount: Math.round(unpaidCashAmount * 100) / 100,
+    unpaidDigitalAmount: Math.round(unpaidDigitalAmount * 100) / 100,
+    totalDeliveryExpected: totalDeliveryFromStudents,
+    totalDeliveryCollected: Math.round(totalDeliveryCollected * 100) / 100,
     totalChangeToReturn: Math.round(totalChangeToReturn * 100) / 100,
     cashShortfall: Math.round(totalUnpaid * 100) / 100,
   };
@@ -419,6 +454,58 @@ export function findSyrianMenuItem(rawItemName: string): SyrianMenuOption | unde
   return SYRIAN_SANDWICHES_MENU.find(
     (opt) => opt.itemName === rawItemName.trim() || normalizeArabicItemName(opt.itemName) === norm
   );
+}
+
+const SAUCE_OR_EXTRA_REGEX = /(تومي|صوص|كاتشب|مايونيز|طحين|مخلل|اضاف|صلص)/;
+
+/**
+ * Classifies an item as sandwich/main (0) or sauce/extra (1).
+ * Sandwiches always come first, followed by sauces and extras.
+ */
+export function getOrderItemSortGroup(itemName: string): 0 | 1 {
+  const syrian = findSyrianMenuItem(itemName);
+  if (syrian) {
+    return syrian.section === 'sauces_extras' ? 1 : 0;
+  }
+  const norm = normalizeArabicItemName(itemName || '');
+  if (SAUCE_OR_EXTRA_REGEX.test(norm)) {
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * Comparator that sorts items strictly as:
+ * 1) Sandwiches / main items first, from cheapest to most expensive
+ * 2) Sauces / extras after sandwiches, from cheapest to most expensive
+ */
+export function compareOrderItemsBySectionAndPrice(
+  a: { itemName: string; unitPrice: number },
+  b: { itemName: string; unitPrice: number }
+): number {
+  const groupA = getOrderItemSortGroup(a.itemName);
+  const groupB = getOrderItemSortGroup(b.itemName);
+  if (groupA !== groupB) {
+    return groupA - groupB;
+  }
+
+  const priceA = Number.isFinite(a.unitPrice) ? a.unitPrice : 0;
+  const priceB = Number.isFinite(b.unitPrice) ? b.unitPrice : 0;
+  if (priceA !== priceB) {
+    return priceA - priceB;
+  }
+
+  const syrianA = findSyrianMenuItem(a.itemName);
+  const syrianB = findSyrianMenuItem(b.itemName);
+  if (syrianA && syrianB) {
+    const idxA = SYRIAN_SANDWICHES_MENU.findIndex((m) => m.id === syrianA.id);
+    const idxB = SYRIAN_SANDWICHES_MENU.findIndex((m) => m.id === syrianB.id);
+    if (idxA !== idxB) {
+      return idxA - idxB;
+    }
+  }
+
+  return (a.itemName || '').localeCompare(b.itemName || '', 'ar');
 }
 
 /**
@@ -473,6 +560,9 @@ export function validateOrderItemInput(
 
   if (!roommateName || roommateName.length < 2) {
     return { valid: false, error: 'من فضلك اكتب اسمك الأول باللغة العربية علشان المشرف يعرف الطلب بتاع مين.' };
+  }
+  if (isReservedPlaceholderName(roommateName)) {
+    return { valid: false, error: 'يرجى كتابة اسمك الحقيقي ثنائي باللغة العربية (غير مسموح باسم "طالب السكن").' };
   }
   if (!isArabicOnlyStudentName(roommateName)) {
     return { valid: false, error: 'يرجى كتابة الاسم باللغة العربية فقط.' };
@@ -681,16 +771,50 @@ export function canModifyOrdersInSession(status: SessionStatus): boolean {
 }
 
 /**
- * Aggregates identical items from all people into a ready-to-send Arabic summary string.
- * Example: [{ itemName: 'شاورما', quantity: 2 }, { itemName: 'شاورما', quantity: 1 }, { itemName: 'كولا', quantity: 2 }]
- * -> "3 شاورما، 2 كولا"
+ * Counts total units of sandwiches/main items versus sauces/extras.
+ */
+export function countSandwichesAndSauces(orders: RoommateOrderItem[]): {
+  sandwichesCount: number;
+  saucesCount: number;
+  totalCount: number;
+} {
+  let sandwichesCount = 0;
+  let saucesCount = 0;
+  for (const item of orders) {
+    const qty = Number.isFinite(item.quantity) ? item.quantity : 0;
+    if (getOrderItemSortGroup(item.itemName) === 1) {
+      saucesCount += qty;
+    } else {
+      sandwichesCount += qty;
+    }
+  }
+  return {
+    sandwichesCount,
+    saucesCount,
+    totalCount: sandwichesCount + saucesCount,
+  };
+}
+
+/**
+ * Aggregates identical items from all people into a ready-to-send vertical Arabic summary string
+ * sorted strictly: Sandwiches cheapest -> most expensive first, then Sauces/Extras cheapest -> most expensive,
+ * followed by total sandwiches and sauces counts.
  */
 export function buildCompactItemsSummary(orders: RoommateOrderItem[]): string {
   const aggregated = aggregateOrdersForMaster(orders);
   if (aggregated.length === 0) return '';
-  return aggregated
-    .map((item) => `${item.totalQuantity} ${item.displayName}`)
-    .join('، ');
+  const sortedForMenu = [...aggregated].sort((a, b) =>
+    compareOrderItemsBySectionAndPrice(
+      { itemName: a.displayName, unitPrice: a.unitPrice },
+      { itemName: b.displayName, unitPrice: b.unitPrice }
+    )
+  );
+  const { sandwichesCount, saucesCount } = countSandwichesAndSauces(orders);
+  const lines = sortedForMenu.map((item) => `${item.totalQuantity} ${item.displayName}`);
+  lines.push('────────────────────');
+  lines.push(`إجمالي السندوتشات: ${sandwichesCount}`);
+  lines.push(`إجمالي الصوصات: ${saucesCount}`);
+  return lines.join('\n');
 }
 
 /**
@@ -743,3 +867,300 @@ export function validateHouseJoinCode(
     normalizedCode: DEFAULT_HOUSE_JOIN_CODE,
   };
 }
+
+/**
+ * Pure transformation for Supervisor edits on a student's orders, payment status,
+ * payment method, and paid cash amount. Computes updated orders, newly added orders,
+ * and deleted order IDs deterministically.
+ */
+export function applySupervisorStudentEdits(
+  summary: RoommateFinancialSummary,
+  draft: SupervisorStudentEditDraft,
+  nowIso: string = new Date().toISOString()
+): {
+  valid: boolean;
+  errorAr?: string;
+  updatedOrders: RoommateOrderItem[];
+  addedOrders: RoommateOrderItem[];
+  deletedOrderIds: string[];
+} {
+  const cleanName = sanitizeTextInput(toEnglishDigits(draft.roommateName || '').trim(), 60);
+  const cleanRoom = normalizeDormRoomInput(toEnglishDigits(draft.roomNumber || '').trim()) || summary.roomNumber;
+
+  if (!cleanName || cleanName.length < 2 || isReservedPlaceholderName(cleanName)) {
+    return {
+      valid: false,
+      errorAr: 'يرجى كتابة اسم صحيح للطالب.',
+      updatedOrders: [],
+      addedOrders: [],
+      deletedOrderIds: [],
+    };
+  }
+
+  const cleanItems = (draft.items || [])
+    .map((item) => {
+      const itemName = sanitizeTextInput(toEnglishDigits(item.itemName || '').trim(), 100);
+      const qty = Math.floor(Number(toEnglishDigits(String(item.quantity))));
+      const price = Math.round(Number(toEnglishDigits(String(item.unitPrice))) * 100) / 100;
+      return {
+        id: item.id,
+        itemName,
+        quantity: Number.isFinite(qty) ? qty : 0,
+        unitPrice: Number.isFinite(price) ? price : 0,
+      };
+    })
+    .filter((item) => item.itemName.length > 0 && item.quantity >= 1 && item.unitPrice > 0);
+
+  if (cleanItems.length === 0) {
+    return {
+      valid: false,
+      errorAr: 'لازم يكون في صنف واحد على الأقل بكمية وسعر صحيحين (أو استخدم زر حذف لمسح الطلب بالكامل).',
+      updatedOrders: [],
+      addedOrders: [],
+      deletedOrderIds: [],
+    };
+  }
+
+  const paymentMethod: PaymentMethod = draft.paymentMethod === 'wallet' ? 'wallet' : 'cash';
+  const rawCash = Number(toEnglishDigits(String(draft.cashPaidAmount)));
+  const totalCashPaid =
+    paymentMethod === 'cash' && Number.isFinite(rawCash) && rawCash >= 0
+      ? Math.min(50000, Math.round(rawCash * 100) / 100)
+      : 0;
+
+  const newSubtotal = Math.round(
+    cleanItems.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0) * 100
+  ) / 100;
+  const newTotalRequired = Math.round((newSubtotal + summary.deliveryShare) * 100) / 100;
+  const hasPendingChange = paymentMethod === 'cash' && totalCashPaid > newTotalRequired;
+
+  const existingById = new Map<string, RoommateOrderItem>();
+  for (const item of summary.items) {
+    existingById.set(item.id, item);
+  }
+  const templateOrder = summary.items[0];
+  const keptIds = new Set<string>();
+  const updatedOrders: RoommateOrderItem[] = [];
+  const addedOrders: RoommateOrderItem[] = [];
+
+  cleanItems.forEach((draftItem, idx) => {
+    const cashForThisOrder = idx === 0 && paymentMethod === 'cash' ? totalCashPaid : 0;
+    const normalizedItemKey = normalizeArabicItemName(draftItem.itemName) || draftItem.itemName;
+    const existing = draftItem.id ? existingById.get(draftItem.id) : undefined;
+
+    if (existing) {
+      keptIds.add(existing.id);
+      updatedOrders.push({
+        ...existing,
+        roommateName: cleanName,
+        roomNumber: cleanRoom,
+        itemName: draftItem.itemName,
+        normalizedItemKey,
+        quantity: Math.min(100, draftItem.quantity),
+        unitPrice: Math.min(10000, draftItem.unitPrice),
+        paymentMethod,
+        cashPaidAmount: cashForThisOrder,
+        isPaid: Boolean(draft.isFullyPaid),
+        isChangeReturned: !hasPendingChange,
+        updatedAt: nowIso,
+      });
+    } else {
+      const generatedId = `sup_edit_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+      addedOrders.push({
+        id: generatedId,
+        deviceId: templateOrder?.deviceId || `supervisor_added_${Date.now()}`,
+        sessionId: templateOrder?.sessionId || 'shared_session',
+        sessionOwnerId: templateOrder?.sessionOwnerId || 'master',
+        authorUid: templateOrder?.authorUid || 'master',
+        memberUids: templateOrder?.memberUids || [],
+        roommateName: cleanName,
+        roomNumber: cleanRoom,
+        itemName: draftItem.itemName,
+        normalizedItemKey,
+        category: templateOrder?.category || 'meals',
+        quantity: Math.min(100, draftItem.quantity),
+        unitPrice: Math.min(10000, draftItem.unitPrice),
+        paymentMethod,
+        cashPaidAmount: cashForThisOrder,
+        isPaid: Boolean(draft.isFullyPaid),
+        isChangeReturned: !hasPendingChange,
+        isPurchased: templateOrder?.isPurchased || false,
+        isDelivered: templateOrder?.isDelivered || false,
+        notes: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+  });
+
+  const deletedOrderIds = summary.items
+    .map((i) => i.id)
+    .filter((id) => !keptIds.has(id));
+
+  return {
+    valid: true,
+    updatedOrders,
+    addedOrders,
+    deletedOrderIds,
+  };
+}
+
+export const SUPERVISOR_LOCAL_TOGGLE_GUARD_MS = 8000;
+
+/**
+ * Pure last-write-wins + local-write guard for Supervisor toggle switches
+ * (Delivery enabled/fee, Syrian Sandwiches menu) so stale cold-server, SSE,
+ * Firestore, or MQTT echoes can never flip a toggle back off after clicking.
+ */
+export function shouldApplyRemoteToggleUpdate(params: {
+  incomingUpdatedAtMs: number;
+  lastKnownUpdatedAtMs: number;
+  lastLocalWriteMs: number;
+  nowMs?: number;
+}): boolean {
+  const now = params.nowMs ?? Date.now();
+  if (
+    params.lastLocalWriteMs > 0 &&
+    now - params.lastLocalWriteMs < SUPERVISOR_LOCAL_TOGGLE_GUARD_MS
+  ) {
+    return false;
+  }
+  const incomingTs =
+    Number.isFinite(params.incomingUpdatedAtMs) && params.incomingUpdatedAtMs > 0
+      ? params.incomingUpdatedAtMs
+      : 0;
+  const knownTs =
+    Number.isFinite(params.lastKnownUpdatedAtMs) && params.lastKnownUpdatedAtMs > 0
+      ? params.lastKnownUpdatedAtMs
+      : 0;
+
+  if (knownTs > 0 && incomingTs <= knownTs) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Keeps only orders created strictly after the Supervisor's last "مسح الكل" (Clear All) epoch.
+ * Orders stay persisted across reloads and server restarts until Supervisor triggers Clear All.
+ */
+export function filterOrdersAfterClearEpoch(
+  orders: RoommateOrderItem[],
+  clearedAtMs: number
+): RoommateOrderItem[] {
+  if (!Number.isFinite(clearedAtMs) || clearedAtMs <= 0) {
+    return orders;
+  }
+  return orders.filter((order) => {
+    const createdMs = Date.parse(order.createdAt || '');
+    if (Number.isFinite(createdMs) && createdMs > 0) {
+      return createdMs > clearedAtMs;
+    }
+    const updatedMs = Date.parse(order.updatedAt || '');
+    if (Number.isFinite(updatedMs) && updatedMs > 0) {
+      return updatedMs > clearedAtMs;
+    }
+    return false;
+  });
+}
+
+/**
+ * Merges a newly added item into the student's local unsent draft cart without publishing to Supervisor.
+ */
+export function mergeDraftItemIntoCart(
+  drafts: RoommateOrderItem[],
+  newOrder: RoommateOrderItem
+): RoommateOrderItem[] {
+  const cleanPrice = Math.round(newOrder.unitPrice * 100) / 100;
+  const newKey = newOrder.normalizedItemKey || normalizeArabicItemName(newOrder.itemName);
+
+  const matchIdx = drafts.findIndex((o) => {
+    const existingKey = o.normalizedItemKey || normalizeArabicItemName(o.itemName);
+    return existingKey === newKey && Math.round(o.unitPrice * 100) / 100 === cleanPrice;
+  });
+
+  if (matchIdx === -1) {
+    return [newOrder, ...drafts];
+  }
+
+  return drafts.map((o, idx) =>
+    idx === matchIdx
+      ? {
+          ...o,
+          quantity: Math.max(1, Math.min(100, o.quantity + newOrder.quantity)),
+          updatedAt: newOrder.updatedAt || new Date().toISOString(),
+        }
+      : o
+  );
+}
+
+/**
+ * Prepares the student's combined sent + draft orders for explicit submission to the Supervisor.
+ * Only called when the student clicks "إرسال الطلب للمشرف".
+ */
+export function prepareOrdersForSupervisorSubmission(params: {
+  sentOrders: RoommateOrderItem[];
+  draftOrders: RoommateOrderItem[];
+  paymentMethod: 'cash' | 'wallet';
+  totalPreparedCash: number;
+  activeDeliveryFee: number;
+  nowIso?: string;
+}): {
+  mergedAllSentOrders: RoommateOrderItem[];
+  totalRequired: number;
+  effectiveTotalCash: number;
+} {
+  const nowIso = params.nowIso || new Date().toISOString();
+  const working: RoommateOrderItem[] = params.sentOrders.map((o) => ({ ...o }));
+
+  for (const draft of params.draftOrders) {
+    const cleanPrice = Math.round(draft.unitPrice * 100) / 100;
+    const draftKey = draft.normalizedItemKey || normalizeArabicItemName(draft.itemName);
+    const existingIdx = working.findIndex(
+      (o) =>
+        !o.isPaid &&
+        !o.isPurchased &&
+        (o.normalizedItemKey || normalizeArabicItemName(o.itemName)) === draftKey &&
+        Math.round(o.unitPrice * 100) / 100 === cleanPrice
+    );
+    if (existingIdx !== -1) {
+      working[existingIdx] = {
+        ...working[existingIdx],
+        quantity: Math.max(1, Math.min(100, working[existingIdx].quantity + draft.quantity)),
+        updatedAt: nowIso,
+      };
+    } else {
+      working.unshift({
+        ...draft,
+        createdAt: draft.createdAt || nowIso,
+        updatedAt: nowIso,
+      });
+    }
+  }
+
+  const itemsSub =
+    Math.round(working.reduce((acc, o) => acc + o.quantity * o.unitPrice, 0) * 100) / 100;
+  const deliveryFee =
+    working.length > 0 ? Math.max(0, Math.round((Number(params.activeDeliveryFee) || 0) * 100) / 100) : 0;
+  const totalRequired = Math.round((itemsSub + deliveryFee) * 100) / 100;
+  const effectiveTotalCash =
+    params.paymentMethod === 'cash'
+      ? Math.max(totalRequired, Math.round((Number(params.totalPreparedCash) || totalRequired) * 100) / 100)
+      : 0;
+
+  const mergedAllSentOrders = working.map((ord, idx) => ({
+    ...ord,
+    paymentMethod: params.paymentMethod,
+    cashPaidAmount: params.paymentMethod === 'cash' && idx === 0 ? effectiveTotalCash : 0,
+    updatedAt: nowIso,
+  }));
+
+  return {
+    mergedAllSentOrders,
+    totalRequired,
+    effectiveTotalCash,
+  };
+}
+
+
+

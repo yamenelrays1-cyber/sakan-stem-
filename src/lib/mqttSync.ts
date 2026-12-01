@@ -57,6 +57,11 @@ export function getSessionStatusTopic(roomCode: string): string {
   return `sakan_app/${cleanRoom}/status/session_status`;
 }
 
+export function getClearEpochTopic(roomCode: string): string {
+  const cleanRoom = (roomCode || DEFAULT_ROOM_CODE).trim();
+  return `sakan_app/${cleanRoom}/status/clear_epoch`;
+}
+
 export function getPushSubTopic(roomCode: string, deviceId: string): string {
   const cleanRoom = (roomCode || DEFAULT_ROOM_CODE).trim();
   return `sakan_app/${cleanRoom}/push_subs/${deviceId}`;
@@ -74,8 +79,9 @@ export class SakanMqttSync {
   private onStatusChange: (status: MqttConnectionStatus) => void;
   private onLockStatusChange?: (locked: boolean) => void;
   private onSessionStatusChange?: (status: SessionStatus) => void;
-  private onDeliveryStatusChange?: (enabled: boolean, fee: number) => void;
-  private onSyrianMenuStatusChange?: (enabled: boolean) => void;
+  private onDeliveryStatusChange?: (enabled: boolean, fee: number, updatedAtMs: number) => void;
+  private onSyrianMenuStatusChange?: (enabled: boolean, updatedAtMs: number) => void;
+  private onClearEpochChange?: (clearedAtMs: number) => void;
   private onPushSubscriptionReceived?: (deviceId: string, sub: PushSubscriptionJSON) => void;
 
   constructor(params: {
@@ -84,8 +90,9 @@ export class SakanMqttSync {
     onStatusChange: (status: MqttConnectionStatus) => void;
     onLockStatusChange?: (locked: boolean) => void;
     onSessionStatusChange?: (status: SessionStatus) => void;
-    onDeliveryStatusChange?: (enabled: boolean, fee: number) => void;
-    onSyrianMenuStatusChange?: (enabled: boolean) => void;
+    onDeliveryStatusChange?: (enabled: boolean, fee: number, updatedAtMs: number) => void;
+    onSyrianMenuStatusChange?: (enabled: boolean, updatedAtMs: number) => void;
+    onClearEpochChange?: (clearedAtMs: number) => void;
     onPushSubscriptionReceived?: (deviceId: string, sub: PushSubscriptionJSON) => void;
   }) {
     this.roomCode = params.roomCode || DEFAULT_ROOM_CODE;
@@ -95,6 +102,7 @@ export class SakanMqttSync {
     this.onSessionStatusChange = params.onSessionStatusChange;
     this.onDeliveryStatusChange = params.onDeliveryStatusChange;
     this.onSyrianMenuStatusChange = params.onSyrianMenuStatusChange;
+    this.onClearEpochChange = params.onClearEpochChange;
     this.onPushSubscriptionReceived = params.onPushSubscriptionReceived;
   }
 
@@ -126,6 +134,7 @@ export class SakanMqttSync {
             getSessionStatusTopic(this.roomCode),
             getDeliveryStatusTopic(this.roomCode),
             getSyrianMenuStatusTopic(this.roomCode),
+            getClearEpochTopic(this.roomCode),
             getPushSubsWildcardTopic(this.roomCode),
           ],
           { qos: 1 }
@@ -189,14 +198,25 @@ export class SakanMqttSync {
         const deliveryTopic = getDeliveryStatusTopic(this.roomCode);
         if (topic === deliveryTopic) {
           if (!payloadStr) {
-            this.onDeliveryStatusChange?.(false, 0);
+            this.onDeliveryStatusChange?.(false, 0, 0);
             return;
           }
           try {
-            const parsed = JSON.parse(payloadStr) as { enabled?: boolean; fee?: number };
+            const parsed = JSON.parse(payloadStr) as {
+              enabled?: boolean;
+              fee?: number;
+              updatedAt?: string;
+              updatedAtMs?: number;
+            };
             const enabled = Boolean(parsed?.enabled);
             const fee = Math.max(0, Math.round((Number(parsed?.fee) || 0) * 100) / 100);
-            this.onDeliveryStatusChange?.(enabled, fee);
+            const parsedTs =
+              typeof parsed?.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)
+                ? parsed.updatedAtMs
+                : parsed?.updatedAt
+                  ? Date.parse(parsed.updatedAt) || 0
+                  : 0;
+            this.onDeliveryStatusChange?.(enabled, fee, parsedTs);
           } catch {
             // ignore
           }
@@ -206,14 +226,42 @@ export class SakanMqttSync {
         const syrianMenuTopic = getSyrianMenuStatusTopic(this.roomCode);
         if (topic === syrianMenuTopic) {
           if (!payloadStr) {
-            this.onSyrianMenuStatusChange?.(false);
+            this.onSyrianMenuStatusChange?.(false, 0);
             return;
           }
           try {
-            const parsed = JSON.parse(payloadStr) as { enabled?: boolean };
-            this.onSyrianMenuStatusChange?.(Boolean(parsed?.enabled));
+            const parsed = JSON.parse(payloadStr) as {
+              enabled?: boolean;
+              updatedAt?: string;
+              updatedAtMs?: number;
+            };
+            const parsedTs =
+              typeof parsed?.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)
+                ? parsed.updatedAtMs
+                : parsed?.updatedAt
+                  ? Date.parse(parsed.updatedAt) || 0
+                  : 0;
+            this.onSyrianMenuStatusChange?.(Boolean(parsed?.enabled), parsedTs);
           } catch {
-            this.onSyrianMenuStatusChange?.(payloadStr === 'true');
+            this.onSyrianMenuStatusChange?.(payloadStr === 'true', 0);
+          }
+          return;
+        }
+
+        const clearEpochTopic = getClearEpochTopic(this.roomCode);
+        if (topic === clearEpochTopic) {
+          if (!payloadStr) return;
+          try {
+            const parsed = JSON.parse(payloadStr) as { clearedAtMs?: number };
+            const ts = Number(parsed?.clearedAtMs);
+            if (Number.isFinite(ts) && ts > 0) {
+              this.onClearEpochChange?.(ts);
+            }
+          } catch {
+            const ts = Number(payloadStr);
+            if (Number.isFinite(ts) && ts > 0) {
+              this.onClearEpochChange?.(ts);
+            }
           }
           return;
         }
@@ -299,7 +347,7 @@ export class SakanMqttSync {
     );
   }
 
-  public publishDeliveryStatus(enabled: boolean, fee: number): void {
+  public publishDeliveryStatus(enabled: boolean, fee: number, updatedAtMs: number = Date.now()): void {
     if (!this.client) return;
     const topic = getDeliveryStatusTopic(this.roomCode);
     this.client.publish(
@@ -307,20 +355,22 @@ export class SakanMqttSync {
       JSON.stringify({
         enabled,
         fee: Math.max(0, Math.round((Number(fee) || 0) * 100) / 100),
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(updatedAtMs).toISOString(),
+        updatedAtMs,
       }),
       { retain: true, qos: 1 }
     );
   }
 
-  public publishSyrianMenuStatus(enabled: boolean): void {
+  public publishSyrianMenuStatus(enabled: boolean, updatedAtMs: number = Date.now()): void {
     if (!this.client) return;
     const topic = getSyrianMenuStatusTopic(this.roomCode);
     this.client.publish(
       topic,
       JSON.stringify({
         enabled: Boolean(enabled),
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(updatedAtMs).toISOString(),
+        updatedAtMs,
       }),
       { retain: true, qos: 1 }
     );
@@ -338,12 +388,23 @@ export class SakanMqttSync {
     this.client.publish(topic, '', { retain: true, qos: 1 });
   }
 
-  public clearAllOrders(orderIds: string[]): void {
+  public publishClearEpoch(clearedAtMs: number = Date.now()): void {
+    if (!this.client) return;
+    const topic = getClearEpochTopic(this.roomCode);
+    this.client.publish(
+      topic,
+      JSON.stringify({ clearedAtMs, updatedAt: new Date(clearedAtMs).toISOString() }),
+      { retain: true, qos: 1 }
+    );
+  }
+
+  public clearAllOrders(orderIds: string[], clearedAtMs: number = Date.now()): void {
     if (!this.client) return;
     for (const id of orderIds) {
       const topic = getOrderTopic(this.roomCode, id);
       this.client.publish(topic, '', { retain: true, qos: 1 });
     }
+    this.publishClearEpoch(clearedAtMs);
   }
 
   public disconnect(): void {

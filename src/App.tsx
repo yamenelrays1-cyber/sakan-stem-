@@ -7,9 +7,11 @@ import {
   type RoommateFinancialSummary,
   type RoommateOrderItem,
   type SessionStatus,
+  type SupervisorStudentEditDraft,
 } from './types/orders';
 import {
   aggregateOrdersForMaster,
+  applySupervisorStudentEdits,
   calculateRoommateSummaries,
   calculateSessionFinancials,
   normalizeArabicItemName,
@@ -18,6 +20,12 @@ import {
   canModifyOrdersInSession,
   getNextSessionStatus,
   getSessionStatusLabelAr,
+  compareOrderItemsBySectionAndPrice,
+  countSandwichesAndSauces,
+  shouldApplyRemoteToggleUpdate,
+  filterOrdersAfterClearEpoch,
+  mergeDraftItemIntoCart,
+  prepareOrdersForSupervisorSubmission,
   MASTER_PASSCODE,
 } from './utils/orderAggregator';
 import {
@@ -26,12 +34,17 @@ import {
   toEnglishDigits,
   verifySessionPayload,
   createVerifiedSessionPayload,
+  validateStudentProfileInput,
+  isReservedPlaceholderName,
   evaluateAttemptRateLimit,
+  isOwnerAccountEmail,
+  PROFILE_LAST_EDITED_AT_KEY,
 } from './utils/emailOtpService';
 import { TopBar, type AppEdition, type ThemeMode } from './components/TopBar';
 import { SessionToolbar } from './components/SessionToolbar';
 import { SessionStatusStepper } from './components/SessionStatusStepper';
 import { OrderSummaryModal } from './components/OrderSummaryModal';
+import { StudentProfileModal } from './components/StudentProfileModal';
 import {
   OrderFormCard,
   SAVED_STUDENT_NAME_KEY,
@@ -44,6 +57,7 @@ import { StudentDeliveryView } from './components/StudentDeliveryView';
 import { PWAInstallModal } from './components/PWAInstallModal';
 import {
   EntryScreen,
+  REGISTERED_ACCOUNTS_KEY,
   VERIFIED_SESSION_STORAGE_KEY,
   SAVED_STUDENT_PASSWORD_KEY,
 } from './components/EntryScreen';
@@ -76,6 +90,41 @@ import {
 
 const LOCAL_STORAGE_DEVICE_ID_KEY = 'sakan_phone_device_id_v1';
 const LOCAL_STORAGE_BASE_PHONE_ID_KEY = 'sakan_base_phone_id_v1';
+const STUDENT_DRAFT_ORDERS_KEY = 'sakan_student_draft_orders_v1';
+const STUDENT_SENT_ORDERS_KEY = 'sakan_student_sent_orders_v1';
+const SUPERVISOR_CLEAR_EPOCH_KEY = 'sakan_supervisor_clear_epoch_v1';
+const DELETED_ORDER_IDS_KEY = 'sakan_deleted_order_ids_v1';
+
+function readStoredOrdersList(storageKey: string): RoommateOrderItem[] {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as RoommateOrderItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function readStoredClearEpoch(): number {
+  try {
+    const v = Number(localStorage.getItem(SUPERVISOR_CLEAR_EPOCH_KEY));
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function readStoredDeletedIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DELETED_ORDER_IDS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
 
 function getOrCreateBasePhoneId(): string {
   if (typeof window === 'undefined') return 'dev_server';
@@ -203,7 +252,9 @@ function getInitialEditionFromUrl(): AppEdition {
 
 function getSavedStudentName(): string {
   try {
-    return sanitizeTextInput(localStorage.getItem(SAVED_STUDENT_NAME_KEY) || '', 60);
+    const cleaned = sanitizeTextInput(localStorage.getItem(SAVED_STUDENT_NAME_KEY) || '', 60);
+    if (!cleaned || isReservedPlaceholderName(cleaned)) return '';
+    return cleaned;
   } catch {
     return '';
   }
@@ -228,13 +279,35 @@ function getSavedStudentEmail(): string {
 
 export default function App() {
   const [deviceId, setDeviceId] = useState<string>(getOrCreatePhoneDeviceId);
-  const [myStudentOrders, setMyStudentOrders] = useState<RoommateOrderItem[]>([]);
+  const [lastClearedAtMs, setLastClearedAtMs] = useState<number>(readStoredClearEpoch);
+  const lastClearedAtMsRef = useRef<number>(lastClearedAtMs);
+  lastClearedAtMsRef.current = lastClearedAtMs;
+  const deletedOrderIdsRef = useRef<Set<string>>(readStoredDeletedIds());
+
+  const [draftStudentOrders, setDraftStudentOrders] = useState<RoommateOrderItem[]>(() =>
+    filterOrdersAfterClearEpoch(readStoredOrdersList(STUDENT_DRAFT_ORDERS_KEY), readStoredClearEpoch())
+  );
+  const [persistedSentOrders, setPersistedSentOrders] = useState<RoommateOrderItem[]>(() => {
+    const deleted = readStoredDeletedIds();
+    return filterOrdersAfterClearEpoch(
+      readStoredOrdersList(STUDENT_SENT_ORDERS_KEY),
+      readStoredClearEpoch()
+    ).filter((o) => !deleted.has(o.id));
+  });
+  const [myStudentOrders, setMyStudentOrders] = useState<RoommateOrderItem[]>(() => {
+    const deleted = readStoredDeletedIds();
+    return filterOrdersAfterClearEpoch(
+      readStoredOrdersList(STUDENT_SENT_ORDERS_KEY),
+      readStoredClearEpoch()
+    ).filter((o) => !deleted.has(o.id));
+  });
   const [masterAllOrders, setMasterAllOrders] = useState<RoommateOrderItem[]>([]);
   const [mqttOrdersMap, setMqttOrdersMap] = useState<Record<string, RoommateOrderItem>>({});
 
   const [savedStudentName, setSavedStudentName] = useState<string>(getSavedStudentName);
   const [savedStudentRoom, setSavedStudentRoom] = useState<DormRoom | ''>(getSavedStudentRoom);
   const [savedStudentEmail, setSavedStudentEmail] = useState<string>(getSavedStudentEmail);
+  const [studentOrderSubmittedMsg, setStudentOrderSubmittedMsg] = useState<string | null>(null);
 
   const [edition, setEdition] = useState<AppEdition>(getInitialEditionFromUrl);
   const [showEntryScreen, setShowEntryScreen] = useState<boolean>(() => {
@@ -258,14 +331,37 @@ export default function App() {
   const [isOffline, setIsOffline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   );
-  const [isDeliveryEnabled, setIsDeliveryEnabled] = useState<boolean>(false);
-  const [deliveryFee, setDeliveryFee] = useState<number>(5);
+  const [isDeliveryEnabled, setIsDeliveryEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('sakan_delivery_enabled_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [deliveryFee, setDeliveryFee] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('sakan_delivery_fee_v1'));
+      return Number.isFinite(saved) && saved >= 0 ? saved : 5;
+    } catch {
+      return 5;
+    }
+  });
   const [isSyrianMenuEnabled, setIsSyrianMenuEnabled] = useState<boolean>(() => {
     try {
       return localStorage.getItem('sakan_syrian_menu_enabled_v1') === 'true';
     } catch {
       return false;
     }
+  });
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState<boolean>(false);
+  const [profileLastEditedAtMs, setProfileLastEditedAtMs] = useState<number | null>(() => {
+    try {
+      const raw = Number(localStorage.getItem(PROFILE_LAST_EDITED_AT_KEY));
+      if (Number.isFinite(raw) && raw > 0) return raw;
+    } catch {
+      // ignore
+    }
+    return null;
   });
   const [passcodeInput, setPasscodeInput] = useState('');
   const [passcodeError, setPasscodeError] = useState<string | null>(null);
@@ -336,8 +432,160 @@ export default function App() {
   const lastKnownLockRef = useRef<boolean | null>(null);
   const lastKnownSessionStatusRef = useRef<SessionStatus | null>(null);
   const initialSyncSettledRef = useRef<boolean>(false);
+  const lastLocalDeliveryWriteMsRef = useRef<number>(0);
+  const lastDeliveryUpdatedAtMsRef = useRef<number>((() => {
+    try {
+      const v = Number(localStorage.getItem('sakan_delivery_updated_at_v1'));
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    } catch {
+      return 0;
+    }
+  })());
+  const lastLocalSyrianWriteMsRef = useRef<number>(0);
+  const lastSyrianUpdatedAtMsRef = useRef<number>((() => {
+    try {
+      const v = Number(localStorage.getItem('sakan_syrian_updated_at_v1'));
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    } catch {
+      return 0;
+    }
+  })());
   const editionRef = useRef<AppEdition>(edition);
   editionRef.current = edition;
+  const deliveryFeeRef = useRef<number>(deliveryFee);
+  deliveryFeeRef.current = deliveryFee;
+
+  const applyIncomingDeliveryState = useCallback(
+    (enabled: boolean, fee: number, incomingUpdatedAtMs: number = 0) => {
+      if (
+        !shouldApplyRemoteToggleUpdate({
+          incomingUpdatedAtMs,
+          lastKnownUpdatedAtMs: lastDeliveryUpdatedAtMsRef.current,
+          lastLocalWriteMs: lastLocalDeliveryWriteMsRef.current,
+        })
+      ) {
+        return;
+      }
+      const cleanFee = Math.max(0, Math.round((Number(fee) || 0) * 100) / 100);
+      if (incomingUpdatedAtMs > lastDeliveryUpdatedAtMsRef.current) {
+        lastDeliveryUpdatedAtMsRef.current = incomingUpdatedAtMs;
+      }
+      setIsDeliveryEnabled(enabled);
+      setDeliveryFee(cleanFee);
+      try {
+        localStorage.setItem('sakan_delivery_enabled_v1', enabled ? 'true' : 'false');
+        localStorage.setItem('sakan_delivery_fee_v1', String(cleanFee));
+        if (incomingUpdatedAtMs > 0) {
+          localStorage.setItem('sakan_delivery_updated_at_v1', String(incomingUpdatedAtMs));
+        }
+      } catch {
+        // ignore
+      }
+    },
+    []
+  );
+
+  const applyIncomingSyrianMenuState = useCallback(
+    (enabled: boolean, incomingUpdatedAtMs: number = 0) => {
+      if (
+        !shouldApplyRemoteToggleUpdate({
+          incomingUpdatedAtMs,
+          lastKnownUpdatedAtMs: lastSyrianUpdatedAtMsRef.current,
+          lastLocalWriteMs: lastLocalSyrianWriteMsRef.current,
+        })
+      ) {
+        return;
+      }
+      if (incomingUpdatedAtMs > lastSyrianUpdatedAtMsRef.current) {
+        lastSyrianUpdatedAtMsRef.current = incomingUpdatedAtMs;
+      }
+      setIsSyrianMenuEnabled(enabled);
+      try {
+        localStorage.setItem('sakan_syrian_menu_enabled_v1', enabled ? 'true' : 'false');
+        if (incomingUpdatedAtMs > 0) {
+          localStorage.setItem('sakan_syrian_updated_at_v1', String(incomingUpdatedAtMs));
+        }
+      } catch {
+        // ignore
+      }
+    },
+    []
+  );
+
+  const persistDrafts = useCallback(
+    (updater: RoommateOrderItem[] | ((prev: RoommateOrderItem[]) => RoommateOrderItem[])) => {
+      setDraftStudentOrders((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        try {
+          localStorage.setItem(STUDENT_DRAFT_ORDERS_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const persistSentVault = useCallback(
+    (updater: RoommateOrderItem[] | ((prev: RoommateOrderItem[]) => RoommateOrderItem[])) => {
+      setPersistedSentOrders((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        try {
+          localStorage.setItem(STUDENT_SENT_ORDERS_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const markOrderDeletedLocally = useCallback((orderId: string) => {
+    deletedOrderIdsRef.current.add(orderId);
+    try {
+      localStorage.setItem(
+        DELETED_ORDER_IDS_KEY,
+        JSON.stringify(Array.from(deletedOrderIdsRef.current).slice(-300))
+      );
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const applyClearEpoch = useCallback(
+    (incomingClearedAtMs: number) => {
+      if (!Number.isFinite(incomingClearedAtMs) || incomingClearedAtMs <= 0) return;
+      if (incomingClearedAtMs <= lastClearedAtMsRef.current) return;
+
+      lastClearedAtMsRef.current = incomingClearedAtMs;
+      setLastClearedAtMs(incomingClearedAtMs);
+      deletedOrderIdsRef.current = new Set();
+      try {
+        localStorage.setItem(SUPERVISOR_CLEAR_EPOCH_KEY, String(incomingClearedAtMs));
+        localStorage.removeItem(DELETED_ORDER_IDS_KEY);
+      } catch {
+        // ignore
+      }
+
+      persistDrafts((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
+      persistSentVault((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
+      setMyStudentOrders((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
+      setMasterAllOrders((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
+      setMqttOrdersMap((prev) => {
+        const next: Record<string, RoommateOrderItem> = {};
+        for (const [id, ord] of Object.entries(prev)) {
+          if (filterOrdersAfterClearEpoch([ord], incomingClearedAtMs).length > 0) {
+            next[id] = ord;
+          }
+        }
+        return next;
+      });
+      setStudentOrderSubmittedMsg(null);
+    },
+    [persistDrafts, persistSentVault]
+  );
 
   const handleSubscribedPush = useCallback(
     (subJson: PushSubscriptionJSON) => {
@@ -519,9 +767,12 @@ export default function App() {
       unsubFirestore = subscribeToHouseSessionRealtime({
           onSessionUpdate: (s) => {
             applyIncomingSessionStatus(s.status);
-            setIsDeliveryEnabled(s.deliveryFee >= 0 ? s.isDeliveryEnabled : false);
-            setDeliveryFee(s.deliveryFee);
-            setIsSyrianMenuEnabled(s.isSyrianMenuEnabled);
+            applyIncomingDeliveryState(
+              s.deliveryFee >= 0 ? s.isDeliveryEnabled : false,
+              s.deliveryFee,
+              0
+            );
+            applyIncomingSyrianMenuState(s.isSyrianMenuEnabled, 0);
           },
           onItemsUpdate: (items) => {
             const nextIds = new Set(items.map((i) => i.id));
@@ -560,18 +811,31 @@ export default function App() {
       unsubAuth();
       if (unsubFirestore) unsubFirestore();
     };
-  }, [applyIncomingSessionStatus]);
+  }, [applyIncomingSessionStatus, applyIncomingDeliveryState, applyIncomingSyrianMenuState]);
 
   // Merge server orders + Firestore onSnapshot orders + MQTT retained orders cleanly for Master & Summary Modal
+  // IMPORTANT: Never includes unsent local student drafts — Supervisor ONLY sees orders after student clicks "إرسال الطلب للمشرف"
   const combinedAllOrders = useMemo(() => {
     const merged = new Map<string, RoommateOrderItem>();
-    for (const ord of myStudentOrders) {
-      merged.set(ord.id, ord);
+    const epoch = lastClearedAtMs;
+    const deletedIds = deletedOrderIdsRef.current;
+
+    for (const ord of filterOrdersAfterClearEpoch(myStudentOrders, epoch)) {
+      if (!deletedIds.has(ord.id)) {
+        merged.set(ord.id, ord);
+      }
     }
-    for (const ord of masterAllOrders) {
-      merged.set(ord.id, ord);
+    for (const ord of filterOrdersAfterClearEpoch(masterAllOrders, epoch)) {
+      if (!deletedIds.has(ord.id)) {
+        const existing = merged.get(ord.id);
+        if (!existing || ord.updatedAt >= existing.updatedAt) {
+          merged.set(ord.id, ord);
+        }
+      }
     }
     for (const [id, ord] of Object.entries(mqttOrdersMap)) {
+      if (deletedIds.has(id)) continue;
+      if (filterOrdersAfterClearEpoch([ord], epoch).length === 0) continue;
       const existing = merged.get(id);
       if (!existing || ord.updatedAt >= existing.updatedAt) {
         merged.set(id, ord);
@@ -580,45 +844,73 @@ export default function App() {
     return Array.from(merged.values()).sort((a, b) =>
       b.createdAt.localeCompare(a.createdAt)
     );
-  }, [myStudentOrders, masterAllOrders, mqttOrdersMap]);
+  }, [myStudentOrders, masterAllOrders, mqttOrdersMap, lastClearedAtMs]);
 
-  // Student's OWN orders on this phone (strictly isolated by deviceId + current student name & room)
-  const combinedMyStudentOrders = useMemo(() => {
-    const merged = new Map<string, RoommateOrderItem>();
-    const activeName = savedStudentName.trim();
-    const activeRoom = savedStudentRoom.trim();
-    const matchesActiveStudent = (ord: RoommateOrderItem) => {
+  const matchesActiveStudent = useCallback(
+    (ord: RoommateOrderItem) => {
+      const activeName = savedStudentName.trim();
+      const activeRoom = savedStudentRoom.trim();
       if (ord.deviceId && ord.deviceId !== deviceId) return false;
       if (activeName && ord.roommateName.trim() !== activeName) return false;
       if (activeRoom && ord.roomNumber.trim() !== activeRoom) return false;
       return true;
-    };
+    },
+    [deviceId, savedStudentName, savedStudentRoom]
+  );
 
-    for (const ord of myStudentOrders) {
-      if (matchesActiveStudent(ord)) {
+  // Student's ALREADY-SENT orders (persisted locally in localStorage vault + synced with server/MQTT until Supervisor clicks "مسح الكل")
+  const combinedMySentOrders = useMemo(() => {
+    const merged = new Map<string, RoommateOrderItem>();
+    const epoch = lastClearedAtMs;
+    const deletedIds = deletedOrderIdsRef.current;
+
+    const consider = (ord: RoommateOrderItem) => {
+      if (deletedIds.has(ord.id)) return;
+      if (!matchesActiveStudent(ord)) return;
+      if (filterOrdersAfterClearEpoch([ord], epoch).length === 0) return;
+      const existing = merged.get(ord.id);
+      if (!existing || ord.updatedAt >= existing.updatedAt) {
         merged.set(ord.id, ord);
       }
+    };
+
+    for (const ord of persistedSentOrders) consider(ord);
+    for (const ord of myStudentOrders) consider(ord);
+    for (const ord of masterAllOrders) consider(ord);
+    for (const ord of Object.values(mqttOrdersMap)) {
+      if (ord.deviceId === deviceId) consider(ord);
     }
-    for (const ord of masterAllOrders) {
-      if (matchesActiveStudent(ord)) {
-        const existing = merged.get(ord.id);
-        if (!existing || ord.updatedAt >= existing.updatedAt) {
-          merged.set(ord.id, ord);
-        }
-      }
-    }
-    for (const [id, ord] of Object.entries(mqttOrdersMap)) {
-      if (ord.deviceId === deviceId && matchesActiveStudent(ord)) {
-        const existing = merged.get(id);
-        if (!existing || ord.updatedAt >= existing.updatedAt) {
-          merged.set(id, ord);
-        }
-      }
-    }
+
     return Array.from(merged.values()).sort((a, b) =>
       b.createdAt.localeCompare(a.createdAt)
     );
-  }, [myStudentOrders, masterAllOrders, mqttOrdersMap, deviceId, savedStudentName, savedStudentRoom]);
+  }, [
+    persistedSentOrders,
+    myStudentOrders,
+    masterAllOrders,
+    mqttOrdersMap,
+    deviceId,
+    matchesActiveStudent,
+    lastClearedAtMs,
+  ]);
+
+  // Student's LOCAL UNSENT DRAFTS (never shown to Supervisor until clicking "إرسال الطلب للمشرف")
+  const myDraftOrders = useMemo(() => {
+    return filterOrdersAfterClearEpoch(draftStudentOrders, lastClearedAtMs)
+      .filter(matchesActiveStudent)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }, [draftStudentOrders, lastClearedAtMs, matchesActiveStudent]);
+
+  const draftOrderIdsSet = useMemo(
+    () => new Set(myDraftOrders.map((o) => o.id)),
+    [myDraftOrders]
+  );
+
+  // Student's combined visible list (unsent drafts on top + persisted sent orders below)
+  const combinedMyStudentOrders = useMemo(
+    () => [...myDraftOrders, ...combinedMySentOrders],
+    [myDraftOrders, combinedMySentOrders]
+  );
 
   // Connect to MQTT.js broker (wss://broker.emqx.io:8084/mqtt) for real-time cross-phone sync
   useEffect(() => {
@@ -635,17 +927,14 @@ export default function App() {
       onSessionStatusChange: (status) => {
         applyIncomingSessionStatus(status);
       },
-      onDeliveryStatusChange: (enabled, fee) => {
-        setIsDeliveryEnabled(enabled);
-        setDeliveryFee(fee);
+      onDeliveryStatusChange: (enabled, fee, updatedAtMs) => {
+        applyIncomingDeliveryState(enabled, fee, updatedAtMs);
       },
-      onSyrianMenuStatusChange: (enabled) => {
-        setIsSyrianMenuEnabled(enabled);
-        try {
-          localStorage.setItem('sakan_syrian_menu_enabled_v1', enabled ? 'true' : 'false');
-        } catch {
-          // ignore
-        }
+      onSyrianMenuStatusChange: (enabled, updatedAtMs) => {
+        applyIncomingSyrianMenuState(enabled, updatedAtMs);
+      },
+      onClearEpochChange: (clearedAtMs) => {
+        applyClearEpoch(clearedAtMs);
       },
       onPushSubscriptionReceived: (subDeviceId, sub) => {
         mqttPushSubsRef.current[subDeviceId] = sub;
@@ -656,18 +945,42 @@ export default function App() {
         }).catch(() => {});
       },
       onOrderReceived: (orderId, order) => {
-        setMqttOrdersMap((prev) => {
-          const next = { ...prev };
-          if (!order) {
-            delete next[orderId];
-          } else {
-            next[orderId] = order;
-          }
-          return next;
-        });
         if (!order) {
+          markOrderDeletedLocally(orderId);
+          setMqttOrdersMap((prev) => {
+            const next = { ...prev };
+            delete next[orderId];
+            return next;
+          });
           setMyStudentOrders((prev) => prev.filter((o) => o.id !== orderId));
           setMasterAllOrders((prev) => prev.filter((o) => o.id !== orderId));
+          persistSentVault((prev) => prev.filter((o) => o.id !== orderId));
+          return;
+        }
+
+        if (filterOrdersAfterClearEpoch([order], lastClearedAtMsRef.current).length === 0) {
+          return;
+        }
+
+        deletedOrderIdsRef.current.delete(orderId);
+        setMqttOrdersMap((prev) => {
+          const existing = prev[orderId];
+          if (existing && existing.updatedAt > order.updatedAt) {
+            return prev;
+          }
+          return { ...prev, [orderId]: order };
+        });
+
+        // Keep student's persistent sent vault updated when Supervisor edits/marks paid/purchased
+        if (order.deviceId === deviceId) {
+          persistSentVault((prev) => {
+            const idx = prev.findIndex((o) => o.id === orderId);
+            if (idx === -1) return prev;
+            if (prev[idx].updatedAt > order.updatedAt) return prev;
+            const next = [...prev];
+            next[idx] = order;
+            return next;
+          });
         }
       },
     });
@@ -679,7 +992,16 @@ export default function App() {
       sync.disconnect();
       mqttRef.current = null;
     };
-  }, [applyIncomingLockState, applyIncomingSessionStatus, deviceId]);
+  }, [
+    applyIncomingLockState,
+    applyIncomingSessionStatus,
+    applyIncomingDeliveryState,
+    applyIncomingSyrianMenuState,
+    applyClearEpoch,
+    markOrderDeletedLocally,
+    persistSentVault,
+    deviceId,
+  ]);
 
   // Fetch ONLY this phone's orders for Student Edition (+ allSessionItems for summary)
   const fetchMyPhoneOrders = useCallback(async () => {
@@ -687,11 +1009,43 @@ export default function App() {
       const res = await fetch(`/api/orders?mode=student&deviceId=${encodeURIComponent(deviceId)}`);
       if (res.ok) {
         const data = await res.json();
+        if (typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0) {
+          applyClearEpoch(data.lastClearedAtMs);
+        }
+        const effectiveEpoch = Math.max(
+          lastClearedAtMsRef.current,
+          typeof data.lastClearedAtMs === 'number' ? data.lastClearedAtMs : 0
+        );
         if (Array.isArray(data.orders)) {
-          setMyStudentOrders(data.orders);
+          const validServerOrders = filterOrdersAfterClearEpoch(data.orders, effectiveEpoch).filter(
+            (o) => !deletedOrderIdsRef.current.has(o.id)
+          );
+          if (validServerOrders.length > 0) {
+            setMyStudentOrders(validServerOrders);
+            persistSentVault((prev) => {
+              const map = new Map<string, RoommateOrderItem>();
+              for (const o of filterOrdersAfterClearEpoch(prev, effectiveEpoch)) {
+                if (!deletedOrderIdsRef.current.has(o.id)) map.set(o.id, o);
+              }
+              for (const o of validServerOrders) {
+                const existing = map.get(o.id);
+                if (!existing || o.updatedAt >= existing.updatedAt) {
+                  map.set(o.id, o);
+                }
+              }
+              return Array.from(map.values());
+            });
+          } else {
+            // Do NOT wipe persisted local sent orders on cold server restart; only clear via clearEpoch
+            setMyStudentOrders((prev) => filterOrdersAfterClearEpoch(prev, effectiveEpoch));
+          }
         }
         if (Array.isArray(data.allSessionItems)) {
-          setMasterAllOrders(data.allSessionItems);
+          setMasterAllOrders(
+            filterOrdersAfterClearEpoch(data.allSessionItems, effectiveEpoch).filter(
+              (o) => !deletedOrderIdsRef.current.has(o.id)
+            )
+          );
         }
         if (
           data.sessionStatus === 'open' ||
@@ -703,27 +1057,31 @@ export default function App() {
           applyIncomingLockState(data.isOrdersLocked);
         }
         if (typeof data.isDeliveryEnabled === 'boolean') {
-          setIsDeliveryEnabled(data.isDeliveryEnabled);
-        }
-        if (typeof data.deliveryFee === 'number') {
-          setDeliveryFee(data.deliveryFee);
+          applyIncomingDeliveryState(
+            data.isDeliveryEnabled,
+            typeof data.deliveryFee === 'number' ? data.deliveryFee : deliveryFeeRef.current,
+            typeof data.deliveryUpdatedAt === 'number' ? data.deliveryUpdatedAt : 0
+          );
         }
         if (typeof data.isSyrianMenuEnabled === 'boolean') {
-          setIsSyrianMenuEnabled(data.isSyrianMenuEnabled);
-          try {
-            localStorage.setItem(
-              'sakan_syrian_menu_enabled_v1',
-              data.isSyrianMenuEnabled ? 'true' : 'false'
-            );
-          } catch {
-            // ignore
-          }
+          applyIncomingSyrianMenuState(
+            data.isSyrianMenuEnabled,
+            typeof data.syrianMenuUpdatedAt === 'number' ? data.syrianMenuUpdatedAt : 0
+          );
         }
       }
     } catch {
       // ignore offline fetch errors
     }
-  }, [deviceId, applyIncomingLockState, applyIncomingSessionStatus]);
+  }, [
+    deviceId,
+    applyClearEpoch,
+    persistSentVault,
+    applyIncomingLockState,
+    applyIncomingSessionStatus,
+    applyIncomingDeliveryState,
+    applyIncomingSyrianMenuState,
+  ]);
 
   // Fetch ALL phones' orders for Supervisor Edition (requires 0902 passcode)
   const fetchMasterOrders = useCallback(async () => {
@@ -732,8 +1090,19 @@ export default function App() {
       const res = await fetch(`/api/orders?mode=master&passcode=${encodeURIComponent(MASTER_PASSCODE)}`);
       if (res.ok) {
         const data = await res.json();
+        if (typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0) {
+          applyClearEpoch(data.lastClearedAtMs);
+        }
+        const effectiveEpoch = Math.max(
+          lastClearedAtMsRef.current,
+          typeof data.lastClearedAtMs === 'number' ? data.lastClearedAtMs : 0
+        );
         if (Array.isArray(data.orders)) {
-          setMasterAllOrders(data.orders);
+          setMasterAllOrders(
+            filterOrdersAfterClearEpoch(data.orders, effectiveEpoch).filter(
+              (o) => !deletedOrderIdsRef.current.has(o.id)
+            )
+          );
         }
         if (
           data.sessionStatus === 'open' ||
@@ -745,27 +1114,30 @@ export default function App() {
           applyIncomingLockState(data.isOrdersLocked);
         }
         if (typeof data.isDeliveryEnabled === 'boolean') {
-          setIsDeliveryEnabled(data.isDeliveryEnabled);
-        }
-        if (typeof data.deliveryFee === 'number') {
-          setDeliveryFee(data.deliveryFee);
+          applyIncomingDeliveryState(
+            data.isDeliveryEnabled,
+            typeof data.deliveryFee === 'number' ? data.deliveryFee : deliveryFeeRef.current,
+            typeof data.deliveryUpdatedAt === 'number' ? data.deliveryUpdatedAt : 0
+          );
         }
         if (typeof data.isSyrianMenuEnabled === 'boolean') {
-          setIsSyrianMenuEnabled(data.isSyrianMenuEnabled);
-          try {
-            localStorage.setItem(
-              'sakan_syrian_menu_enabled_v1',
-              data.isSyrianMenuEnabled ? 'true' : 'false'
-            );
-          } catch {
-            // ignore
-          }
+          applyIncomingSyrianMenuState(
+            data.isSyrianMenuEnabled,
+            typeof data.syrianMenuUpdatedAt === 'number' ? data.syrianMenuUpdatedAt : 0
+          );
         }
       }
     } catch {
       // ignore offline fetch errors
     }
-  }, [isMasterUnlocked, applyIncomingLockState, applyIncomingSessionStatus]);
+  }, [
+    isMasterUnlocked,
+    applyClearEpoch,
+    applyIncomingLockState,
+    applyIncomingSessionStatus,
+    applyIncomingDeliveryState,
+    applyIncomingSyrianMenuState,
+  ]);
 
   useEffect(() => {
     fetchMyPhoneOrders();
@@ -788,8 +1160,14 @@ export default function App() {
           isOrdersLocked?: boolean;
           isDeliveryEnabled?: boolean;
           deliveryFee?: number;
+          deliveryUpdatedAt?: number;
           isSyrianMenuEnabled?: boolean;
+          syrianMenuUpdatedAt?: number;
+          lastClearedAtMs?: number;
         };
+        if (typeof parsed.lastClearedAtMs === 'number' && parsed.lastClearedAtMs > 0) {
+          applyClearEpoch(parsed.lastClearedAtMs);
+        }
         if (
           parsed.sessionStatus === 'open' ||
           parsed.sessionStatus === 'sent' ||
@@ -806,21 +1184,17 @@ export default function App() {
           );
         }
         if (typeof parsed.isDeliveryEnabled === 'boolean') {
-          setIsDeliveryEnabled(parsed.isDeliveryEnabled);
-        }
-        if (typeof parsed.deliveryFee === 'number') {
-          setDeliveryFee(parsed.deliveryFee);
+          applyIncomingDeliveryState(
+            parsed.isDeliveryEnabled,
+            typeof parsed.deliveryFee === 'number' ? parsed.deliveryFee : deliveryFeeRef.current,
+            typeof parsed.deliveryUpdatedAt === 'number' ? parsed.deliveryUpdatedAt : 0
+          );
         }
         if (typeof parsed.isSyrianMenuEnabled === 'boolean') {
-          setIsSyrianMenuEnabled(parsed.isSyrianMenuEnabled);
-          try {
-            localStorage.setItem(
-              'sakan_syrian_menu_enabled_v1',
-              parsed.isSyrianMenuEnabled ? 'true' : 'false'
-            );
-          } catch {
-            // ignore
-          }
+          applyIncomingSyrianMenuState(
+            parsed.isSyrianMenuEnabled,
+            typeof parsed.syrianMenuUpdatedAt === 'number' ? parsed.syrianMenuUpdatedAt : 0
+          );
         }
       } catch {
         // ignore parse errors
@@ -833,7 +1207,16 @@ export default function App() {
     return () => {
       evtSource.close();
     };
-  }, [fetchMyPhoneOrders, fetchMasterOrders, isMasterUnlocked, applyIncomingLockState, applyIncomingSessionStatus]);
+  }, [
+    fetchMyPhoneOrders,
+    fetchMasterOrders,
+    isMasterUnlocked,
+    applyClearEpoch,
+    applyIncomingLockState,
+    applyIncomingSessionStatus,
+    applyIncomingDeliveryState,
+    applyIncomingSyrianMenuState,
+  ]);
 
   const handleSelectEdition = (nextEdition: AppEdition) => {
     setEdition(nextEdition);
@@ -869,20 +1252,26 @@ export default function App() {
     room: DormRoom,
     email: string = 'student@sakan.local'
   ) => {
-    const trimmedName = sanitizeTextInput(name, 60);
+    const profileValidation = validateStudentProfileInput(name, room);
+    if (!profileValidation.valid) {
+      setShowEntryScreen(true);
+      return;
+    }
+    const trimmedName = profileValidation.sanitizedName;
+    const normalizedRoom = profileValidation.sanitizedRoom as DormRoom;
     const trimmedEmail = sanitizeTextInput(email || 'student@sakan.local', 120).toLowerCase();
     const isProfileChanged =
       (normalizeArabicItemName(trimmedName) || trimmedName) !==
         (normalizeArabicItemName(savedStudentName) || savedStudentName.trim()) ||
-      room !== savedStudentRoom;
-    const nextDeviceId = computeProfileDeviceId(trimmedName, room);
+      normalizedRoom !== savedStudentRoom;
+    const nextDeviceId = computeProfileDeviceId(trimmedName, normalizedRoom);
 
     try {
       localStorage.setItem(SAVED_STUDENT_NAME_KEY, trimmedName);
-      localStorage.setItem(SAVED_STUDENT_ROOM_KEY, room);
+      localStorage.setItem(SAVED_STUDENT_ROOM_KEY, normalizedRoom);
       localStorage.setItem(SAVED_STUDENT_EMAIL_KEY, trimmedEmail);
       localStorage.setItem(LOCAL_STORAGE_DEVICE_ID_KEY, nextDeviceId);
-      const signedSession = createVerifiedSessionPayload(trimmedEmail, trimmedName, room);
+      const signedSession = createVerifiedSessionPayload(trimmedEmail, trimmedName, normalizedRoom);
       localStorage.setItem(VERIFIED_SESSION_STORAGE_KEY, JSON.stringify(signedSession));
       if (isStandaloneAppMode()) {
         localStorage.setItem(STANDALONE_LOGIN_DONE_KEY, 'true');
@@ -901,13 +1290,29 @@ export default function App() {
     }
 
     setSavedStudentName(trimmedName);
-    setSavedStudentRoom(room);
+    setSavedStudentRoom(normalizedRoom);
     setSavedStudentEmail(trimmedEmail);
+    try {
+      const rawAccounts = localStorage.getItem(REGISTERED_ACCOUNTS_KEY);
+      const accountsMap = rawAccounts
+        ? (JSON.parse(rawAccounts) as Record<string, { lastProfileEditedAt?: number }>)
+        : {};
+      const acctEditedAt = Number(accountsMap?.[trimmedEmail]?.lastProfileEditedAt);
+      if (!isOwnerAccountEmail(trimmedEmail) && Number.isFinite(acctEditedAt) && acctEditedAt > 0) {
+        setProfileLastEditedAtMs(acctEditedAt);
+        localStorage.setItem(PROFILE_LAST_EDITED_AT_KEY, String(acctEditedAt));
+      } else {
+        setProfileLastEditedAtMs(null);
+        localStorage.removeItem(PROFILE_LAST_EDITED_AT_KEY);
+      }
+    } catch {
+      // ignore
+    }
     setEdition('student');
     setShowEntryScreen(false);
     void ensureHouseMembershipInFirestore({
       personName: trimmedName,
-      roomNumber: room,
+      roomNumber: normalizedRoom,
       isSupervisor: false,
     });
     ensureNotificationPermission(handleSubscribedPush).then((perm) => setNotificationPermission(perm));
@@ -988,7 +1393,18 @@ export default function App() {
     [combinedAllOrders, activeDeliveryFee]
   );
 
-  // Student's own combined financial summary across all items they ordered
+  // Strictly ONLY yamenelrays1@gmail.com is exempt from delivery fees (never by display name)
+  const isCurrentStudentDeliveryExempt = useMemo(
+    () => isOwnerAccountEmail(savedStudentEmail),
+    [savedStudentEmail]
+  );
+
+  const myEffectiveDeliveryFee = useMemo(
+    () => (isCurrentStudentDeliveryExempt ? 0 : activeDeliveryFee),
+    [isCurrentStudentDeliveryExempt, activeDeliveryFee]
+  );
+
+  // Student's own combined financial summary across all items they ordered (drafts + already-sent)
   const myItemsSubtotal = useMemo(
     () =>
       Math.round(
@@ -1000,57 +1416,95 @@ export default function App() {
   const myTotalRequired = useMemo(
     () =>
       combinedMyStudentOrders.length > 0
-        ? Math.round((myItemsSubtotal + activeDeliveryFee) * 100) / 100
+        ? Math.round((myItemsSubtotal + myEffectiveDeliveryFee) * 100) / 100
         : 0,
-    [combinedMyStudentOrders.length, myItemsSubtotal, activeDeliveryFee]
+    [combinedMyStudentOrders.length, myItemsSubtotal, myEffectiveDeliveryFee]
   );
 
-  const myCurrentPreparedCash = useMemo(
+  const sentPaymentMethod: 'cash' | 'wallet' = useMemo(
     () =>
-      Math.round(
-        combinedMyStudentOrders.reduce((acc, o) => acc + o.cashPaidAmount, 0) * 100
-      ) / 100,
-    [combinedMyStudentOrders]
-  );
-
-  const myCurrentPaymentMethod: 'cash' | 'wallet' = useMemo(
-    () =>
-      combinedMyStudentOrders.some((o) => o.paymentMethod === 'wallet')
+      combinedMySentOrders.some((o) => o.paymentMethod === 'wallet')
         ? 'wallet'
         : 'cash',
-    [combinedMyStudentOrders]
+    [combinedMySentOrders]
   );
+
+  const sentPreparedCash = useMemo(
+    () =>
+      Math.round(
+        combinedMySentOrders.reduce((acc, o) => acc + o.cashPaidAmount, 0) * 100
+      ) / 100,
+    [combinedMySentOrders]
+  );
+
+  const [studentPaymentMethod, setStudentPaymentMethod] = useState<'cash' | 'wallet'>('cash');
+  const [studentPreparedInput, setStudentPreparedInput] = useState<string>('');
+  const [isSubmittingToSupervisor, setIsSubmittingToSupervisor] = useState<boolean>(false);
+
+  const myCurrentPaymentMethod: 'cash' | 'wallet' = studentPaymentMethod;
+
+  const myCurrentPreparedCash = useMemo(() => {
+    if (studentPaymentMethod !== 'cash') return 0;
+    const typed = Number(toEnglishDigits(studentPreparedInput));
+    if (studentPreparedInput.trim() !== '' && Number.isFinite(typed) && typed >= 0) {
+      return Math.round(typed * 100) / 100;
+    }
+    if (sentPreparedCash > 0) return sentPreparedCash;
+    return myTotalRequired;
+  }, [studentPaymentMethod, studentPreparedInput, sentPreparedCash, myTotalRequired]);
 
   const isMyOrdersFullyPaid = useMemo(
     () =>
-      combinedMyStudentOrders.length > 0 &&
-      combinedMyStudentOrders.every((o) => o.isPaid),
-    [combinedMyStudentOrders]
+      myDraftOrders.length === 0 &&
+      combinedMySentOrders.length > 0 &&
+      combinedMySentOrders.every((o) => o.isPaid),
+    [myDraftOrders.length, combinedMySentOrders]
   );
 
-  const myChangeDue = useMemo(
-    () =>
-      !isMyOrdersFullyPaid && myCurrentPaymentMethod === 'cash'
-        ? Math.max(0, Math.round((myCurrentPreparedCash - myTotalRequired) * 100) / 100)
-        : 0,
-    [isMyOrdersFullyPaid, myCurrentPaymentMethod, myCurrentPreparedCash, myTotalRequired]
-  );
-
-  const [studentPreparedInput, setStudentPreparedInput] = useState<string>('');
-  const [studentOrderSubmittedMsg, setStudentOrderSubmittedMsg] = useState<string | null>(null);
+  const myChangeDue = useMemo(() => {
+    if (myCurrentPaymentMethod !== 'cash') return 0;
+    const allChangeReturned =
+      myDraftOrders.length === 0 &&
+      combinedMySentOrders.length > 0 &&
+      combinedMySentOrders.every((o) => Boolean(o.isChangeReturned));
+    if (allChangeReturned) return 0;
+    return Math.max(0, Math.round((myCurrentPreparedCash - myTotalRequired) * 100) / 100);
+  }, [myDraftOrders.length, combinedMySentOrders, myCurrentPaymentMethod, myCurrentPreparedCash, myTotalRequired]);
 
   useEffect(() => {
     if (combinedMyStudentOrders.length === 0) {
+      setStudentPaymentMethod('cash');
       setStudentPreparedInput('');
       setStudentOrderSubmittedMsg(null);
       return;
     }
-    const effective =
-      myCurrentPaymentMethod === 'cash'
-        ? Math.max(myTotalRequired, myCurrentPreparedCash || myTotalRequired)
-        : 0;
-    setStudentPreparedInput(String(effective));
-  }, [myCurrentPreparedCash, myTotalRequired, myCurrentPaymentMethod, combinedMyStudentOrders.length]);
+    if (combinedMySentOrders.length > 0 && myDraftOrders.length === 0) {
+      setStudentPaymentMethod(sentPaymentMethod);
+      const effective =
+        sentPaymentMethod === 'cash'
+          ? Math.max(myTotalRequired, sentPreparedCash || myTotalRequired)
+          : 0;
+      setStudentPreparedInput(String(effective));
+      return;
+    }
+    // Keep student's draft cash input >= new total automatically
+    setStudentPreparedInput((prev) => {
+      if (studentPaymentMethod !== 'cash') return '0';
+      const num = Number(toEnglishDigits(prev));
+      if (!prev.trim() || !Number.isFinite(num) || num < myTotalRequired) {
+        return String(myTotalRequired);
+      }
+      return prev;
+    });
+  }, [
+    combinedMyStudentOrders.length,
+    combinedMySentOrders.length,
+    myDraftOrders.length,
+    sentPaymentMethod,
+    sentPreparedCash,
+    myTotalRequired,
+    studentPaymentMethod,
+  ]);
 
   const applyPaymentAcrossMyOrders = useCallback(
     async (
@@ -1063,7 +1517,7 @@ export default function App() {
         Math.round(
           ordersList.reduce((acc, o) => acc + o.quantity * o.unitPrice, 0) * 100
         ) / 100;
-      const totalReq = Math.round((itemsSub + activeDeliveryFee) * 100) / 100;
+      const totalReq = Math.round((itemsSub + myEffectiveDeliveryFee) * 100) / 100;
       const effectiveTotalCash =
         nextMethod === 'cash'
           ? Math.max(totalReq, Math.round((Number(desiredTotalCash) || totalReq) * 100) / 100)
@@ -1074,9 +1528,11 @@ export default function App() {
         ...ord,
         paymentMethod: nextMethod,
         cashPaidAmount: nextMethod === 'cash' && idx === 0 ? effectiveTotalCash : 0,
+        isDeliveryExempt: isCurrentStudentDeliveryExempt,
         updatedAt: nowIso,
       }));
 
+      persistSentVault(updatedList);
       setMyStudentOrders(updatedList);
       setMqttOrdersMap((prev) => {
         const next = { ...prev };
@@ -1108,9 +1564,10 @@ export default function App() {
         // ignore network error
       }
     },
-    [deviceId, activeDeliveryFee]
+    [deviceId, myEffectiveDeliveryFee, isCurrentStudentDeliveryExempt, persistSentVault]
   );
 
+  // Adding an item in OrderFormCard saves ONLY to local draft cart (never sent to Supervisor until clicking "إرسال الطلب للمشرف")
   const handleAddOrder = async (sanitized: {
     roommateName: string;
     roomNumber: string;
@@ -1123,42 +1580,20 @@ export default function App() {
     cashPaidAmount: number;
     notes: string;
   }) => {
-    const cleanNewPrice = Math.round(sanitized.unitPrice * 100) / 100;
-    const existingSamePriceOrder = combinedMyStudentOrders.find(
-      (o) =>
-        !o.isPaid &&
-        !o.isPurchased &&
-        (o.normalizedItemKey || normalizeArabicItemName(o.itemName)) ===
-          sanitized.normalizedItemKey &&
-        Math.round(o.unitPrice * 100) / 100 === cleanNewPrice
-    );
-    if (existingSamePriceOrder) {
-      await handleUpdateOrderQuantity(
-        existingSamePriceOrder.id,
-        existingSamePriceOrder.quantity + sanitized.quantity
-      );
+    if (
+      !sanitized.roommateName.trim() ||
+      isReservedPlaceholderName(sanitized.roommateName) ||
+      !normalizeDormRoomInput(sanitized.roomNumber)
+    ) {
+      setShowEntryScreen(true);
       return;
     }
 
+    const nowIso = new Date().toISOString();
     const newId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const isPaid = false;
-    const activeMethod: PaymentMethod =
-      combinedMyStudentOrders.length > 0 ? myCurrentPaymentMethod : 'cash';
-    const itemSubtotal = Math.round(sanitized.quantity * sanitized.unitPrice * 100) / 100;
-    const newItemsSubtotal = Math.round((myItemsSubtotal + itemSubtotal) * 100) / 100;
-    const newTotalReq = Math.round((newItemsSubtotal + activeDeliveryFee) * 100) / 100;
-    const hadCustomHigherBill =
-      combinedMyStudentOrders.length > 0 && myCurrentPreparedCash > myTotalRequired;
-    const targetTotalPrepared =
-      activeMethod === 'cash'
-        ? hadCustomHigherBill
-          ? Math.max(newTotalReq, myCurrentPreparedCash)
-          : newTotalReq
-        : 0;
-
-    // If this is the first order or we put total prepared cash on the newest (first) order:
     const currentUid = auth.currentUser?.uid || 'sakan_default_owner';
-    const newOrder: RoommateOrderItem = {
+
+    const newDraftOrder: RoommateOrderItem = {
       id: newId,
       deviceId,
       sessionId: DEFAULT_ROOM_CODE,
@@ -1172,71 +1607,130 @@ export default function App() {
       category: sanitized.category,
       quantity: sanitized.quantity,
       unitPrice: sanitized.unitPrice,
-      paymentMethod: activeMethod,
-      cashPaidAmount: activeMethod === 'cash' ? targetTotalPrepared : 0,
-      isPaid,
+      paymentMethod: studentPaymentMethod,
+      cashPaidAmount: 0,
+      isPaid: false,
       isPurchased: false,
+      isDeliveryExempt: isCurrentStudentDeliveryExempt,
       notes: sanitized.notes,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
-    const zeroedPreviousOrders = combinedMyStudentOrders.map((ord) => ({
-      ...ord,
-      paymentMethod: activeMethod,
-      cashPaidAmount: 0,
-      updatedAt: new Date().toISOString(),
-    }));
+    persistDrafts((prev) => mergeDraftItemIntoCart(prev, newDraftOrder));
+    setStudentOrderSubmittedMsg(null);
+  };
 
-    const nextOrdersList = [newOrder, ...zeroedPreviousOrders];
-
-    // 1. Optimistic update on this student's phone
-    setMyStudentOrders(nextOrdersList);
-    setMqttOrdersMap((prev) => {
-      const next = { ...prev, [newId]: newOrder };
-      for (const z of zeroedPreviousOrders) {
-        next[z.id] = z;
-      }
-      return next;
-    });
-
-    // 2. Publish to MQTT cloud & Firebase Firestore (real-time onSnapshot)
-    mqttRef.current?.publishOrder(newOrder);
-    void saveOrderItemToFirestore(newOrder);
-    for (const z of zeroedPreviousOrders) {
-      mqttRef.current?.publishOrder(z);
-      void updateOrderItemStudentFieldsInFirestore(z.id, {
-        paymentMethod: activeMethod,
-        cashPaidAmount: 0,
-      });
+  // Explicit submission: ONLY here do student draft items get published to Supervisor (MQTT + Express + Firestore + local persistent vault)
+  const handleSubmitStudentOrdersToSupervisor = async () => {
+    if (isOrdersLocked || !canModifyOrdersInSession(sessionStatus)) {
+      setStatusBanner('الطلبات مقفولة حالياً من المشرف — لا يمكن إرسال طلبات جديدة.');
+      return;
     }
+    if (combinedMyStudentOrders.length === 0) return;
 
-    // 3. Persist to backend API
+    setIsSubmittingToSupervisor(true);
     try {
-      await fetch('/api/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: newId,
-          deviceId,
-          ...sanitized,
-          paymentMethod: activeMethod,
-          cashPaidAmount: activeMethod === 'cash' ? targetTotalPrepared : 0,
-        }),
+      const num = Number(toEnglishDigits(studentPreparedInput));
+      const validCash =
+        studentPaymentMethod === 'cash'
+          ? Number.isFinite(num) && num >= myTotalRequired
+            ? num
+            : myTotalRequired
+          : 0;
+      if (studentPaymentMethod === 'cash') {
+        setStudentPreparedInput(String(validCash));
+      }
+
+      const nowIso = new Date().toISOString();
+      const { mergedAllSentOrders, totalRequired, effectiveTotalCash } =
+        prepareOrdersForSupervisorSubmission({
+          sentOrders: combinedMySentOrders,
+          draftOrders: myDraftOrders,
+          paymentMethod: studentPaymentMethod,
+          totalPreparedCash: validCash,
+          activeDeliveryFee: myEffectiveDeliveryFee,
+          nowIso,
+        });
+
+      const finalOrders: RoommateOrderItem[] = mergedAllSentOrders.map((ord) => ({
+        ...ord,
+        isDeliveryExempt: isCurrentStudentDeliveryExempt,
+      }));
+
+      // 1. Move drafts -> persistent local sent vault (stays saved until Supervisor clicks "مسح الكل")
+      persistSentVault(finalOrders);
+      persistDrafts([]);
+      setMyStudentOrders(finalOrders);
+      setMqttOrdersMap((prev) => {
+        const next = { ...prev };
+        for (const ord of finalOrders) {
+          deletedOrderIdsRef.current.delete(ord.id);
+          next[ord.id] = ord;
+        }
+        return next;
       });
-      if (zeroedPreviousOrders.length > 0) {
+
+      // 2. Publish to MQTT cloud & Firebase Firestore
+      for (const ord of finalOrders) {
+        mqttRef.current?.publishOrder(ord);
+        void saveOrderItemToFirestore(ord);
+      }
+
+      // 3. Persist to Express backend API
+      try {
+        for (const ord of finalOrders) {
+          await fetch('/api/orders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: ord.id,
+              deviceId,
+              roommateName: ord.roommateName,
+              roomNumber: ord.roomNumber,
+              itemName: ord.itemName,
+              normalizedItemKey: ord.normalizedItemKey,
+              category: ord.category,
+              quantity: ord.quantity,
+              unitPrice: ord.unitPrice,
+              paymentMethod: ord.paymentMethod,
+              cashPaidAmount: ord.cashPaidAmount,
+              isDeliveryExempt: Boolean(ord.isDeliveryExempt),
+              notes: ord.notes,
+              createdAt: ord.createdAt,
+            }),
+          });
+        }
         await fetch('/api/orders/student-payment', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             deviceId,
-            paymentMethod: activeMethod,
-            totalCashPaidAmount: targetTotalPrepared,
+            paymentMethod: studentPaymentMethod,
+            totalCashPaidAmount: effectiveTotalCash,
           }),
         });
+      } catch {
+        // ignore network errors — order remains persisted in local vault & MQTT
       }
-    } catch {
-      // ignore network error
+
+      const changeVal =
+        studentPaymentMethod === 'cash'
+          ? Math.max(0, Math.round((effectiveTotalCash - totalRequired) * 100) / 100)
+          : 0;
+      setStudentOrderSubmittedMsg(
+        studentPaymentMethod === 'cash'
+          ? `تم إرسال طلبك للمشرف بنجاح ✅ وهيفضل محفوظ لحد ما المشرف يعمل مسح الكل (المطلوب: ${totalRequired} ج.م${
+              myEffectiveDeliveryFee > 0 ? ` شاملة ${myEffectiveDeliveryFee} ج.م دليفري` : ''
+            } · هتجهز: ${effectiveTotalCash} ج.م${
+              changeVal > 0 ? ` · الباقي ليك: ${changeVal} ج.م` : ''
+            })`
+          : `تم إرسال طلبك للمشرف بنجاح ✅ وهيفضل محفوظ لحد ما المشرف يعمل مسح الكل (المطلوب فودافون كاش: ${totalRequired} ج.م${
+              myEffectiveDeliveryFee > 0 ? ` شاملة ${myEffectiveDeliveryFee} ج.م دليفري` : ''
+            })`
+      );
+    } finally {
+      setIsSubmittingToSupervisor(false);
     }
   };
 
@@ -1248,7 +1742,19 @@ export default function App() {
     }
 
     const clamped = Math.max(1, Math.min(100, newQuantity));
-    const target = combinedMyStudentOrders.find((o) => o.id === orderId);
+
+    // If item is still a local draft, update locally ONLY (never publish to Supervisor)
+    if (draftOrderIdsSet.has(orderId)) {
+      persistDrafts((prev) =>
+        prev.map((o) =>
+          o.id === orderId ? { ...o, quantity: clamped, updatedAt: new Date().toISOString() } : o
+        )
+      );
+      setStudentOrderSubmittedMsg(null);
+      return;
+    }
+
+    const target = combinedMySentOrders.find((o) => o.id === orderId);
     if (
       !target ||
       !canUserModifyOrder(target, {
@@ -1262,19 +1768,19 @@ export default function App() {
       return;
     }
 
-    const updatedList = combinedMyStudentOrders.map((o) =>
+    const updatedList = combinedMySentOrders.map((o) =>
       o.id === orderId ? { ...o, quantity: clamped, updatedAt: new Date().toISOString() } : o
     );
     const newItemsSub =
       Math.round(
         updatedList.reduce((acc, o) => acc + o.quantity * o.unitPrice, 0) * 100
       ) / 100;
-    const newTotalReq = Math.round((newItemsSub + activeDeliveryFee) * 100) / 100;
-    const hadCustomHigherBill = myCurrentPreparedCash > myTotalRequired;
+    const newTotalReq = Math.round((newItemsSub + myEffectiveDeliveryFee) * 100) / 100;
+    const hadCustomHigherBill = sentPreparedCash > myTotalRequired;
     const desiredCash =
-      myCurrentPaymentMethod === 'cash'
+      sentPaymentMethod === 'cash'
         ? hadCustomHigherBill
-          ? Math.max(newTotalReq, myCurrentPreparedCash)
+          ? Math.max(newTotalReq, sentPreparedCash)
           : newTotalReq
         : 0;
 
@@ -1293,41 +1799,53 @@ export default function App() {
       // ignore
     }
 
-    await applyPaymentAcrossMyOrders(updatedList, myCurrentPaymentMethod, desiredCash);
+    await applyPaymentAcrossMyOrders(updatedList, sentPaymentMethod, desiredCash);
   };
 
-  // Master marks student's change due (الباقي) as خالص
-  const handleSettleRoommateChange = async (summary: RoommateFinancialSummary) => {
+  // Step 1: Master marks money received (استلمت الفلوس) WITHOUT erasing student's cashPaidAmount / changeDue
+  const handleMarkRoommatePaid = async (summary: RoommateFinancialSummary) => {
     const itemIds = summary.items.map((i) => i.id);
     const nowIso = new Date().toISOString();
+    const hasPendingChange = summary.paymentMethod === 'cash' && summary.changeDue > 0;
 
     for (const item of summary.items) {
-      const itemSubtotal = Math.round(item.quantity * item.unitPrice * 100) / 100;
-      const settledOrder: RoommateOrderItem = {
+      const paidOrder: RoommateOrderItem = {
         ...item,
-        cashPaidAmount: item.paymentMethod === 'cash' ? itemSubtotal : 0,
         isPaid: true,
+        isChangeReturned: !hasPendingChange,
         updatedAt: nowIso,
       };
-      setMqttOrdersMap((prev) => ({ ...prev, [item.id]: settledOrder }));
-      mqttRef.current?.publishOrder(settledOrder);
+      setMqttOrdersMap((prev) => ({ ...prev, [item.id]: paidOrder }));
+      mqttRef.current?.publishOrder(paidOrder);
       void updateOrderItemSupervisorFieldsInFirestore(item.id, {
         isPaid: true,
-        cashPaidAmount: settledOrder.cashPaidAmount,
       });
     }
 
     setMasterAllOrders((prev) =>
-      prev.map((o) => {
-        if (!itemIds.includes(o.id)) return o;
-        const itemSubtotal = Math.round(o.quantity * o.unitPrice * 100) / 100;
-        return {
-          ...o,
-          cashPaidAmount: o.paymentMethod === 'cash' ? itemSubtotal : 0,
-          isPaid: true,
-          updatedAt: nowIso,
-        };
-      })
+      prev.map((o) =>
+        itemIds.includes(o.id)
+          ? {
+              ...o,
+              isPaid: true,
+              isChangeReturned: !hasPendingChange,
+              updatedAt: nowIso,
+            }
+          : o
+      )
+    );
+
+    setMyStudentOrders((prev) =>
+      prev.map((o) =>
+        itemIds.includes(o.id)
+          ? {
+              ...o,
+              isPaid: true,
+              isChangeReturned: !hasPendingChange,
+              updatedAt: nowIso,
+            }
+          : o
+      )
     );
 
     try {
@@ -1337,11 +1855,197 @@ export default function App() {
         body: JSON.stringify({
           passcode: MASTER_PASSCODE,
           orderIds: itemIds,
+          action: 'mark_paid',
         }),
       });
     } catch {
       // ignore
     }
+  };
+
+  // Step 2A: Master sets or edits owed change (خانة الباقي لوحده) AFTER receiving money
+  const handleUpdateRoommateChange = async (
+    summary: RoommateFinancialSummary,
+    rawChangeAmount: number
+  ) => {
+    const itemIds = summary.items.map((i) => i.id);
+    if (itemIds.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const cleanChange =
+      Number.isFinite(rawChangeAmount) && rawChangeAmount > 0
+        ? Math.round(rawChangeAmount * 100) / 100
+        : 0;
+    const targetTotalCash =
+      summary.paymentMethod === 'cash'
+        ? Math.round((summary.totalRequired + cleanChange) * 100) / 100
+        : 0;
+    const firstId = summary.items[0].id;
+
+    for (const item of summary.items) {
+      const nextCashForItem = item.id === firstId ? targetTotalCash : 0;
+      const updatedOrder: RoommateOrderItem = {
+        ...item,
+        isPaid: true,
+        cashPaidAmount: nextCashForItem,
+        isChangeReturned: cleanChange === 0,
+        updatedAt: nowIso,
+      };
+      setMqttOrdersMap((prev) => ({ ...prev, [item.id]: updatedOrder }));
+      mqttRef.current?.publishOrder(updatedOrder);
+      void updateOrderItemSupervisorFieldsInFirestore(item.id, {
+        isPaid: true,
+        cashPaidAmount: nextCashForItem,
+      });
+    }
+
+    const applyLocalChange = (list: RoommateOrderItem[]) =>
+      list.map((o) => {
+        if (!itemIds.includes(o.id)) return o;
+        return {
+          ...o,
+          isPaid: true,
+          cashPaidAmount: o.id === firstId ? targetTotalCash : 0,
+          isChangeReturned: cleanChange === 0,
+          updatedAt: nowIso,
+        };
+      });
+
+    setMasterAllOrders(applyLocalChange);
+    setMyStudentOrders(applyLocalChange);
+
+    try {
+      await fetch('/api/orders/settle-roommate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          passcode: MASTER_PASSCODE,
+          orderIds: itemIds,
+          action: cleanChange === 0 ? 'return_change' : 'set_change',
+          totalRequired: summary.totalRequired,
+          changeAmount: cleanChange,
+        }),
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  // Step 2B: Master marks change returned (تم تسليم الباقي) independently
+  const handleReturnRoommateChange = async (summary: RoommateFinancialSummary) => {
+    await handleUpdateRoommateChange(summary, 0);
+  };
+
+  // Master full edit for a student's orders, payment status, payment method, and paid cash amount
+  const handleSupervisorEditStudentOrders = async (
+    summary: RoommateFinancialSummary,
+    draft: SupervisorStudentEditDraft
+  ) => {
+    const nowIso = new Date().toISOString();
+    const result = applySupervisorStudentEdits(summary, draft, nowIso);
+    if (!result.valid) {
+      setStatusBanner(result.errorAr || 'تعذر حفظ التعديلات.');
+      return;
+    }
+
+    const { updatedOrders, addedOrders, deletedOrderIds } = result;
+    const deletedSet = new Set(deletedOrderIds);
+    const updatedById = new Map(updatedOrders.map((o) => [o.id, o]));
+
+    // 1. Update MQTT map + publish updated/added orders + remove deleted orders
+    setMqttOrdersMap((prev) => {
+      const next = { ...prev };
+      for (const delId of deletedOrderIds) {
+        delete next[delId];
+      }
+      for (const item of [...updatedOrders, ...addedOrders]) {
+        next[item.id] = item;
+      }
+      return next;
+    });
+
+    for (const delId of deletedOrderIds) {
+      mqttRef.current?.deleteOrder(delId);
+      void deleteOrderItemFromFirestore(delId);
+    }
+
+    for (const item of updatedOrders) {
+      mqttRef.current?.publishOrder(item);
+      void updateOrderItemSupervisorFieldsInFirestore(item.id, {
+        isPaid: item.isPaid,
+        cashPaidAmount: item.cashPaidAmount,
+      });
+    }
+
+    for (const item of addedOrders) {
+      mqttRef.current?.publishOrder(item);
+      void saveOrderItemToFirestore(item);
+    }
+
+    // 2. Update React local lists
+    const applyListUpdate = (list: RoommateOrderItem[]) => {
+      const filtered = list
+        .filter((o) => !deletedSet.has(o.id))
+        .map((o) => updatedById.get(o.id) || o);
+      return [...addedOrders, ...filtered];
+    };
+
+    setMasterAllOrders(applyListUpdate);
+    setMyStudentOrders((prev) => {
+      const touchesMine = prev.some(
+        (o) => deletedSet.has(o.id) || updatedById.has(o.id)
+      );
+      if (!touchesMine) return prev;
+      return applyListUpdate(prev);
+    });
+
+    // 3. Persist to Express backend API
+    try {
+      await Promise.all([
+        ...deletedOrderIds.map((delId) =>
+          fetch(`/api/orders/${encodeURIComponent(delId)}`, {
+            method: 'DELETE',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-master-passcode': MASTER_PASSCODE,
+            },
+            body: JSON.stringify({ passcode: MASTER_PASSCODE }),
+          })
+        ),
+        ...updatedOrders.map((item) =>
+          fetch(`/api/orders/${encodeURIComponent(item.id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-master-passcode': MASTER_PASSCODE,
+            },
+            body: JSON.stringify({
+              passcode: MASTER_PASSCODE,
+              roommateName: item.roommateName,
+              roomNumber: item.roomNumber,
+              itemName: item.itemName,
+              normalizedItemKey: item.normalizedItemKey,
+              quantity: item.quantity,
+              unitPrice: item.unitPrice,
+              paymentMethod: item.paymentMethod,
+              cashPaidAmount: item.cashPaidAmount,
+              isPaid: item.isPaid,
+              isChangeReturned: item.isChangeReturned,
+            }),
+          })
+        ),
+        ...addedOrders.map((item) =>
+          fetch('/api/orders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(item),
+          })
+        ),
+      ]);
+    } catch {
+      // ignore offline backend errors — MQTT + localStorage already synced
+    }
+
+    setStatusBanner(`تم حفظ تعديلات طلبات وحساب ${draft.roommateName} بنجاح ✅`);
   };
 
   // Master marks whether student received their items (استلم حاجته ولا لسه)
@@ -1454,8 +2158,15 @@ export default function App() {
       return;
     }
 
+    // Deleting a local draft item never touches Supervisor, MQTT, or backend API
+    if (!isSupervisor && draftOrderIdsSet.has(orderId)) {
+      setDeleteOrderSignal((prev) => prev + 1);
+      persistDrafts((prev) => prev.filter((o) => o.id !== orderId));
+      return;
+    }
+
     const targetOrder =
-      combinedMyStudentOrders.find((o) => o.id === orderId) ||
+      combinedMySentOrders.find((o) => o.id === orderId) ||
       combinedAllOrders.find((o) => o.id === orderId);
     if (
       targetOrder &&
@@ -1471,7 +2182,9 @@ export default function App() {
     }
 
     setDeleteOrderSignal((prev) => prev + 1);
-    const remainingMyOrders = combinedMyStudentOrders.filter((o) => o.id !== orderId);
+    markOrderDeletedLocally(orderId);
+    const remainingSentOrders = combinedMySentOrders.filter((o) => o.id !== orderId);
+    persistSentVault((prev) => prev.filter((o) => o.id !== orderId));
     setMyStudentOrders((prev) => prev.filter((o) => o.id !== orderId));
     setMasterAllOrders((prev) => prev.filter((o) => o.id !== orderId));
     setMqttOrdersMap((prev) => {
@@ -1494,22 +2207,22 @@ export default function App() {
       // ignore
     }
 
-    if (edition === 'student' && remainingMyOrders.length > 0) {
+    if (edition === 'student' && remainingSentOrders.length > 0) {
       const newItemsSub =
         Math.round(
-          remainingMyOrders.reduce((acc, o) => acc + o.quantity * o.unitPrice, 0) * 100
+          remainingSentOrders.reduce((acc, o) => acc + o.quantity * o.unitPrice, 0) * 100
         ) / 100;
-      const newTotalReq = Math.round((newItemsSub + activeDeliveryFee) * 100) / 100;
-      const hadCustomHigherBill = myCurrentPreparedCash > myTotalRequired;
+      const newTotalReq = Math.round((newItemsSub + myEffectiveDeliveryFee) * 100) / 100;
+      const hadCustomHigherBill = sentPreparedCash > myTotalRequired;
       const desiredCash =
-        myCurrentPaymentMethod === 'cash'
+        sentPaymentMethod === 'cash'
           ? hadCustomHigherBill
-            ? Math.max(newTotalReq, myCurrentPreparedCash)
+            ? Math.max(newTotalReq, sentPreparedCash)
             : newTotalReq
           : 0;
       await applyPaymentAcrossMyOrders(
-        remainingMyOrders,
-        myCurrentPaymentMethod,
+        remainingSentOrders,
+        sentPaymentMethod,
         desiredCash
       );
     }
@@ -1592,9 +2305,19 @@ export default function App() {
 
   const handleUpdateDeliverySettings = async (nextEnabled: boolean, nextFee: number) => {
     const cleanFee = Math.max(0, Math.round((Number(nextFee) || 0) * 100) / 100);
+    const nowMs = Date.now();
+    lastLocalDeliveryWriteMsRef.current = nowMs;
+    lastDeliveryUpdatedAtMsRef.current = nowMs;
     setIsDeliveryEnabled(nextEnabled);
     setDeliveryFee(cleanFee);
-    mqttRef.current?.publishDeliveryStatus(nextEnabled, cleanFee);
+    try {
+      localStorage.setItem('sakan_delivery_enabled_v1', nextEnabled ? 'true' : 'false');
+      localStorage.setItem('sakan_delivery_fee_v1', String(cleanFee));
+      localStorage.setItem('sakan_delivery_updated_at_v1', String(nowMs));
+    } catch {
+      // ignore
+    }
+    mqttRef.current?.publishDeliveryStatus(nextEnabled, cleanFee, nowMs);
     void updateSessionConfigInFirestore({
       isDeliveryEnabled: nextEnabled,
       deliveryFee: cleanFee,
@@ -1608,6 +2331,7 @@ export default function App() {
           passcode: MASTER_PASSCODE,
           enabled: nextEnabled,
           fee: cleanFee,
+          updatedAtMs: nowMs,
         }),
       });
     } catch {
@@ -1617,13 +2341,17 @@ export default function App() {
 
   const handleToggleSyrianMenu = async () => {
     const nextEnabled = !isSyrianMenuEnabled;
+    const nowMs = Date.now();
+    lastLocalSyrianWriteMsRef.current = nowMs;
+    lastSyrianUpdatedAtMsRef.current = nowMs;
     setIsSyrianMenuEnabled(nextEnabled);
     try {
       localStorage.setItem('sakan_syrian_menu_enabled_v1', nextEnabled ? 'true' : 'false');
+      localStorage.setItem('sakan_syrian_updated_at_v1', String(nowMs));
     } catch {
       // ignore
     }
-    mqttRef.current?.publishSyrianMenuStatus(nextEnabled);
+    mqttRef.current?.publishSyrianMenuStatus(nextEnabled, nowMs);
     void updateSessionConfigInFirestore({
       isSyrianMenuEnabled: nextEnabled,
     });
@@ -1635,6 +2363,7 @@ export default function App() {
         body: JSON.stringify({
           passcode: MASTER_PASSCODE,
           enabled: nextEnabled,
+          updatedAtMs: nowMs,
         }),
       });
     } catch {
@@ -1642,9 +2371,70 @@ export default function App() {
     }
   };
 
+  const handleStudentUpdateProfile = (newName: string, newRoom: DormRoom) => {
+    const cleanName = sanitizeTextInput(newName, 60);
+    const cleanRoom = (normalizeDormRoomInput(newRoom) || newRoom) as DormRoom;
+    const nowMs = Date.now();
+    const email = (savedStudentEmail || localStorage.getItem(SAVED_STUDENT_EMAIL_KEY) || '')
+      .trim()
+      .toLowerCase();
+    const isOwner = isOwnerAccountEmail(email);
+
+    setSavedStudentName(cleanName);
+    setSavedStudentRoom(cleanRoom);
+    if (!isOwner) {
+      setProfileLastEditedAtMs(nowMs);
+    }
+
+    // Keep local draft items aligned with updated name & room
+    persistDrafts((prev) =>
+      prev.map((o) =>
+        o.deviceId === deviceId
+          ? { ...o, roommateName: cleanName, roomNumber: cleanRoom }
+          : o
+      )
+    );
+
+    try {
+      localStorage.setItem(SAVED_STUDENT_NAME_KEY, cleanName);
+      localStorage.setItem(SAVED_STUDENT_ROOM_KEY, cleanRoom);
+      if (!isOwner) {
+        localStorage.setItem(PROFILE_LAST_EDITED_AT_KEY, String(nowMs));
+      }
+
+      if (email) {
+        const verifiedSession = createVerifiedSessionPayload(email, cleanName, cleanRoom);
+        localStorage.setItem(VERIFIED_SESSION_STORAGE_KEY, JSON.stringify(verifiedSession));
+
+        const rawAccounts = localStorage.getItem(REGISTERED_ACCOUNTS_KEY);
+        if (rawAccounts) {
+          const map = JSON.parse(rawAccounts) as Record<string, Record<string, unknown>>;
+          if (map && typeof map === 'object' && map[email]) {
+            map[email] = {
+              ...map[email],
+              name: cleanName,
+              room: cleanRoom,
+              ...(isOwner ? {} : { lastProfileEditedAt: nowMs }),
+            };
+            localStorage.setItem(REGISTERED_ACCOUNTS_KEY, JSON.stringify(map));
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    setStatusBanner(
+      isOwner
+        ? `تم تحديث بياناتك: ${cleanName} — ${cleanRoom} ✅ (حسابك متاح للتعديل في أي وقت)`
+        : `تم تحديث بياناتك: ${cleanName} — ${cleanRoom} ✅ (التعديل القادم متاح بعد أسبوع)`
+    );
+  };
+
   const handleClearAllOrders = async () => {
+    const clearedAtMs = Date.now();
     const allIds = combinedAllOrders.map((o) => o.id);
-    mqttRef.current?.clearAllOrders(allIds);
+    mqttRef.current?.clearAllOrders(allIds, clearedAtMs);
     mqttRef.current?.publishLockStatus(false);
     mqttRef.current?.publishSessionStatus('open');
     for (const id of allIds) {
@@ -1652,9 +2442,12 @@ export default function App() {
     }
     void updateSessionStatusInFirestore('open');
 
+    applyClearEpoch(clearedAtMs);
     setMasterAllOrders([]);
     setMyStudentOrders([]);
     setMqttOrdersMap({});
+    persistSentVault([]);
+    persistDrafts([]);
     lastKnownLockRef.current = false;
     lastKnownSessionStatusRef.current = 'open';
     setIsOrdersLocked(false);
@@ -1664,7 +2457,7 @@ export default function App() {
       await fetch('/api/orders/clear', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: MASTER_PASSCODE }),
+        body: JSON.stringify({ passcode: MASTER_PASSCODE, clearedAtMs }),
       });
     } catch {
       // ignore
@@ -1673,16 +2466,25 @@ export default function App() {
   };
 
   const handleCopyMasterSummary = async () => {
+    const sortedForCopy = [...aggregatedItems].sort((a, b) =>
+      compareOrderItemsBySectionAndPrice(
+        { itemName: a.displayName, unitPrice: a.unitPrice },
+        { itemName: b.displayName, unitPrice: b.unitPrice }
+      )
+    );
+    const { sandwichesCount, saucesCount } = countSandwichesAndSauces(combinedAllOrders);
     const lines: string[] = [
       `🛒 *مجموع الطلبات للمشرف:*`,
-      ...aggregatedItems.map(
+      ...sortedForCopy.map(
         (item) =>
           `• ${item.totalQuantity} × ${item.displayName} = ${item.totalCost} ج.م`
       ),
+      `🌯 إجمالي السندوتشات: ${sandwichesCount} | 🧄 إجمالي الصوصات: ${saucesCount}`,
       `────────────────────`,
       `👥 *الاسم والأوض والطلبات والباقي:*`,
       ...roommateSummaries.map((s) => {
-        const itemsText = s.items.map((i) => `${i.quantity}× ${i.itemName}`).join(' + ');
+        const sortedStudentItems = [...s.items].sort(compareOrderItemsBySectionAndPrice);
+        const itemsText = sortedStudentItems.map((i) => `${i.quantity}× ${i.itemName}`).join(' + ');
         return s.isFullyPaid
           ? `• ${s.roommateName} (${s.roomNumber}) [${itemsText}]: مطلوب ${s.totalRequired} ج.م | تم الدفع (خالص)`
           : s.paymentMethod === 'cash'
@@ -1711,7 +2513,7 @@ export default function App() {
       data-theme={theme}
       className="min-h-screen flex flex-col bg-slate-50 text-slate-900 transition-colors duration-300"
     >
-      {/* Top Bar with Theme Toggle (Crescent Moon / Sun) + Top Log Out Button */}
+      {/* Top Bar with Student Profile Gear Icon + Theme Toggle + Log Out */}
       <TopBar
         edition={edition}
         onSelectEdition={(nextEd) => {
@@ -1724,6 +2526,9 @@ export default function App() {
         }}
         showLogoutButton={!showEntryScreen}
         onLogout={handleStudentLogout}
+        showProfileSettingsButton={!showEntryScreen && edition === 'student'}
+        studentDisplayName={savedStudentName}
+        onOpenProfileSettings={() => setIsProfileModalOpen(true)}
         theme={theme}
         onToggleTheme={handleToggleTheme}
       />
@@ -1760,6 +2565,17 @@ export default function App() {
           orders={combinedAllOrders}
         />
       )}
+
+      {/* Student Profile Modal (عرض الاسم والغرفة وتعديلهم كل أسبوع) */}
+      <StudentProfileModal
+        isOpen={isProfileModalOpen}
+        onClose={() => setIsProfileModalOpen(false)}
+        currentName={savedStudentName}
+        currentRoom={savedStudentRoom}
+        currentEmail={savedStudentEmail}
+        lastEditedAtMs={profileLastEditedAtMs}
+        onSaveProfile={handleStudentUpdateProfile}
+      />
 
       {/* PWA / APK Installation Modal */}
       <PWAInstallModal
@@ -1900,8 +2716,8 @@ export default function App() {
             <OrderFormCard
               nameInputRef={nameInputRef}
               isOrdersLocked={isOrdersLocked || !isModificationAllowed}
-              isDeliveryEnabled={isDeliveryEnabled}
-              deliveryFee={deliveryFee}
+              isDeliveryEnabled={isDeliveryEnabled && !isCurrentStudentDeliveryExempt}
+              deliveryFee={myEffectiveDeliveryFee}
               isSyrianMenuEnabled={isSyrianMenuEnabled}
               savedStudentName={savedStudentName}
               savedStudentRoom={savedStudentRoom}
@@ -1924,18 +2740,28 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span
                     className={`px-2.5 py-1 rounded-xl text-xs font-bold font-mono tabular-nums inline-flex items-center gap-1.5 border transition-colors ${
-                      activeDeliveryFee > 0
-                        ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs'
-                        : 'bg-slate-100 text-slate-400 border-slate-200'
+                      isCurrentStudentDeliveryExempt
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : myEffectiveDeliveryFee > 0
+                          ? 'bg-emerald-600 text-white border-emerald-500 shadow-xs'
+                          : 'bg-slate-100 text-slate-400 border-slate-200'
                     }`}
                   >
                     <span
                       className={`w-2 h-2 rounded-full ${
-                        activeDeliveryFee > 0 ? 'bg-white animate-pulse' : 'bg-slate-400'
+                        isCurrentStudentDeliveryExempt
+                          ? 'bg-emerald-500'
+                          : myEffectiveDeliveryFee > 0
+                            ? 'bg-white animate-pulse'
+                            : 'bg-slate-400'
                       }`}
                     />
                     <span>
-                      {activeDeliveryFee > 0 ? `🛵 الدليفري ${activeDeliveryFee} ج.م` : '🛵 الدليفري'}
+                      {isCurrentStudentDeliveryExempt
+                        ? '🛵 معفي من الدليفري (0 ج.م)'
+                        : myEffectiveDeliveryFee > 0
+                          ? `🛵 الدليفري ${myEffectiveDeliveryFee} ج.م`
+                          : '🛵 الدليفري'}
                     </span>
                   </span>
                   {combinedMyStudentOrders.length > 0 && (
@@ -1960,14 +2786,35 @@ export default function App() {
               {combinedMyStudentOrders.length === 0 ? (
                 <div className="py-6 text-center space-y-2">
                   <p className="text-xs text-slate-500">
-                    لسه مضفتش طلبات — ضيف طلباتك من فوق وهيظهرلك هنا الإجمالي المطلوب منك.
+                    لسه مضفتش طلبات — ضيف طلباتك من فوق، ولما تخلص اضغط «إرسال الطلب للمشرف» علشان يوصله ويتحفظ.
                   </p>
                 </div>
               ) : (
                 <>
+                  {myDraftOrders.length > 0 && (
+                    <div
+                      id="student-unsent-drafts-notice"
+                      role="status"
+                      className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900"
+                    >
+                      ⏳ عندك {myDraftOrders.length} صنف لسه متبعتش للمشرف — مش هيظهر عند المشرف غير لما تضغط زر «إرسال الطلب للمشرف» تحت.
+                    </div>
+                  )}
+
+                  {myDraftOrders.length === 0 && combinedMySentOrders.length > 0 && (
+                    <div
+                      id="student-sent-persisted-notice"
+                      role="status"
+                      className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800"
+                    >
+                      ✅ طلبك مبعوت للمشرف ومحفوظ عندك لحد ما المشرف يعمل «مسح الكل».
+                    </div>
+                  )}
+
                   <div className="divide-y divide-slate-100">
                     {combinedMyStudentOrders.map((order) => {
                       const lineTotal = Math.round(order.quantity * order.unitPrice * 100) / 100;
+                      const isDraftItem = draftOrderIdsSet.has(order.id);
                       return (
                         <div
                           key={order.id}
@@ -1976,6 +2823,15 @@ export default function App() {
                           <div className="flex flex-wrap items-center gap-2 text-sm">
                             <span className="font-bold text-amber-800 font-mono tabular-nums">
                               {order.quantity} × {order.itemName}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
+                                isDraftItem
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              }`}
+                            >
+                              {isDraftItem ? 'مسودة — لم يُرسل' : 'تم الإرسال ✓'}
                             </span>
                             <span className="text-xs text-slate-400" aria-hidden="true">
                               ·
@@ -2029,7 +2885,7 @@ export default function App() {
                     })}
                   </div>
 
-                  {/* Unified Payment & Prepared Money Section Once After Ordering Everything (Showing Delivery Fee Clearly Before Sending) */}
+                  {/* Unified Payment & Prepared Money Section Once After Ordering Everything */}
                   <div className="p-4 sm:p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       <div className="p-3 rounded-xl bg-white border border-slate-200">
@@ -2043,8 +2899,10 @@ export default function App() {
                       <div className="p-3 rounded-xl bg-white border border-slate-200">
                         <div className="text-[11px] text-slate-500">فلوس الدليفري</div>
                         <div className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-amber-800 mt-0.5">
-                          {activeDeliveryFee}{' '}
-                          <span className="text-xs font-normal text-slate-500">ج.م</span>
+                          {myEffectiveDeliveryFee}{' '}
+                          <span className="text-xs font-normal text-slate-500">
+                            {isCurrentStudentDeliveryExempt ? 'ج.م (معفي)' : 'ج.م'}
+                          </span>
                         </div>
                       </div>
 
@@ -2115,12 +2973,8 @@ export default function App() {
                               type="button"
                               onClick={() => {
                                 setStudentOrderSubmittedMsg(null);
+                                setStudentPaymentMethod('cash');
                                 setStudentPreparedInput(String(myTotalRequired));
-                                applyPaymentAcrossMyOrders(
-                                  combinedMyStudentOrders,
-                                  'cash',
-                                  myTotalRequired
-                                );
                               }}
                               className={`min-h-[38px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                                 myCurrentPaymentMethod === 'cash'
@@ -2134,8 +2988,8 @@ export default function App() {
                               type="button"
                               onClick={() => {
                                 setStudentOrderSubmittedMsg(null);
+                                setStudentPaymentMethod('wallet');
                                 setStudentPreparedInput('0');
-                                applyPaymentAcrossMyOrders(combinedMyStudentOrders, 'wallet', 0);
                               }}
                               className={`min-h-[38px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                                 myCurrentPaymentMethod === 'wallet'
@@ -2168,14 +3022,6 @@ export default function App() {
                                   const raw = toEnglishDigits(e.target.value).replace(/[^0-9.]/g, '');
                                   setStudentPreparedInput(raw);
                                   setStudentOrderSubmittedMsg(null);
-                                  const num = Number(raw);
-                                  if (Number.isFinite(num) && num >= myTotalRequired) {
-                                    applyPaymentAcrossMyOrders(
-                                      combinedMyStudentOrders,
-                                      'cash',
-                                      num
-                                    );
-                                  }
                                 }}
                                 onBlur={() => {
                                   const num = Number(toEnglishDigits(studentPreparedInput));
@@ -2184,11 +3030,6 @@ export default function App() {
                                       ? num
                                       : myTotalRequired;
                                   setStudentPreparedInput(String(validCash));
-                                  applyPaymentAcrossMyOrders(
-                                    combinedMyStudentOrders,
-                                    'cash',
-                                    validCash
-                                  );
                                 }}
                                 className="w-full h-11 px-3.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
                               />
@@ -2221,43 +3062,28 @@ export default function App() {
                           <button
                             id="submit-student-orders-btn"
                             type="button"
-                            onClick={async () => {
-                              const num = Number(toEnglishDigits(studentPreparedInput));
-                              const validCash =
-                                myCurrentPaymentMethod === 'cash'
-                                  ? Number.isFinite(num) && num >= myTotalRequired
-                                    ? num
-                                    : myTotalRequired
-                                  : 0;
-                              if (myCurrentPaymentMethod === 'cash') {
-                                setStudentPreparedInput(String(validCash));
-                              }
-                              await applyPaymentAcrossMyOrders(
-                                combinedMyStudentOrders,
-                                myCurrentPaymentMethod,
-                                validCash
-                              );
-                              const changeVal =
-                                myCurrentPaymentMethod === 'cash'
-                                  ? Math.max(0, Math.round((validCash - myTotalRequired) * 100) / 100)
-                                  : 0;
-                              setStudentOrderSubmittedMsg(
-                                myCurrentPaymentMethod === 'cash'
-                                  ? `تم إرسال طلبك للمشرف بنجاح ✅ (المطلوب: ${myTotalRequired} ج.م${
-                                      activeDeliveryFee > 0 ? ` شاملة ${activeDeliveryFee} ج.م دليفري` : ''
-                                    } · هتجهز: ${validCash} ج.م${
-                                      changeVal > 0 ? ` · الباقي ليك: ${changeVal} ج.م` : ''
-                                    })`
-                                  : `تم إرسال طلبك للمشرف بنجاح ✅ (المطلوب فودافون كاش: ${myTotalRequired} ج.م${
-                                      activeDeliveryFee > 0 ? ` شاملة ${activeDeliveryFee} ج.م دليفري` : ''
-                                    })`
-                              );
-                            }}
-                            className="w-full h-12 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-2 transition-all shadow-md cursor-pointer"
+                            disabled={isSubmittingToSupervisor || isOrdersLocked || !isModificationAllowed}
+                            onClick={handleSubmitStudentOrdersToSupervisor}
+                            className={`w-full h-12 rounded-xl active:scale-[0.99] font-bold text-sm sm:text-base flex items-center justify-center gap-2 transition-all shadow-md cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                              myDraftOrders.length > 0
+                                ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                                : 'bg-slate-900 hover:bg-slate-800 text-white'
+                            }`}
                           >
                             <span>
-                              إرسال الطلب للمشرف ({myTotalRequired} ج.م
-                              {activeDeliveryFee > 0 ? ` شاملة ${activeDeliveryFee} ج.م دليفري` : ''})
+                              {isSubmittingToSupervisor
+                                ? 'جاري الإرسال للمشرف...'
+                                : myDraftOrders.length > 0
+                                  ? `إرسال الطلب للمشرف الآن (${myTotalRequired} ج.م${
+                                      myEffectiveDeliveryFee > 0
+                                        ? ` شاملة ${myEffectiveDeliveryFee} ج.م دليفري`
+                                        : ''
+                                    })`
+                                  : `تحديث وإرسال الطلب للمشرف (${myTotalRequired} ج.م${
+                                      myEffectiveDeliveryFee > 0
+                                        ? ` شاملة ${myEffectiveDeliveryFee} ج.م دليفري`
+                                        : ''
+                                    })`}
                             </span>
                           </button>
                         </div>
@@ -2342,7 +3168,11 @@ export default function App() {
 
             <CashSettlementView
               roommateSummaries={roommateSummaries}
-              onSettleRoommateChange={handleSettleRoommateChange}
+              onMarkRoommatePaid={handleMarkRoommatePaid}
+              onReturnRoommateChange={handleReturnRoommateChange}
+              onUpdateRoommateChange={handleUpdateRoommateChange}
+              onEditRoommateOrders={handleSupervisorEditStudentOrders}
+              isSyrianMenuEnabled={isSyrianMenuEnabled}
               onDeleteOrder={handleDeleteOrder}
             />
 

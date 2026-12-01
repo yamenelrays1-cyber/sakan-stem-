@@ -13,6 +13,7 @@ import {
   validateEmailInput,
   validatePasswordInput,
   validateStudentProfileInput,
+  validateLoginAccount,
   evaluateAttemptRateLimit,
   createVerifiedSessionPayload,
   verifySessionPayload,
@@ -189,5 +190,44 @@ test('hashPassword and verifyPasswordHash securely hash passwords with per-email
   assert.equal(verifyPasswordHash('WrongPass999', 'user1@gmail.com', hash1), false);
   assert.equal(verifyPasswordHash('MySecretPass123', 'user2@gmail.com', hash1), false);
 });
+
+test('validateStudentProfileInput rejects placeholder names and validateLoginAccount blocks unregistered accounts', () => {
+  assert.equal(validateStudentProfileInput('طالب السكن', '404').valid, false);
+  assert.equal(validateStudentProfileInput('طلبات السكن', '404').valid, false);
+
+  // Unregistered account cannot log in (must sign up with real name + room)
+  const missingAccount = validateLoginAccount(undefined, 'secret123', 'new@gmail.com');
+  assert.equal(missingAccount.valid, false);
+  assert.equal(missingAccount.needsSignup, true);
+
+  // Corrupted/legacy account with placeholder name cannot log in
+  const placeholderAccount = validateLoginAccount(
+    {
+      email: 'old@gmail.com',
+      name: 'طالب السكن',
+      room: 'غرفة 404',
+      passwordHash: hashPassword('secret123', 'old@gmail.com'),
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    'secret123',
+    'old@gmail.com'
+  );
+  assert.equal(placeholderAccount.valid, false);
+  assert.equal(placeholderAccount.needsSignup, true);
+
+  // Properly registered account with real Arabic full name + room succeeds with right password
+  const validAccount = {
+    email: 'ahmed@gmail.com',
+    name: 'أحمد سامي',
+    room: 'غرفة 405',
+    passwordHash: hashPassword('secret123', 'ahmed@gmail.com'),
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  assert.equal(validateLoginAccount(validAccount, 'wrong999', 'ahmed@gmail.com').valid, false);
+  assert.equal(validateLoginAccount(validAccount, 'secret123', 'ahmed@gmail.com').valid, true);
+});
+
 
 

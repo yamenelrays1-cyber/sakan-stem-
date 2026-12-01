@@ -339,6 +339,34 @@ export function normalizeDormRoomInput(rawRoom: string): string {
   return `غرفة ${withoutPrefix.replace(/\s+/g, ' ')}`;
 }
 
+const RESERVED_PLACEHOLDER_NAMES = new Set([
+  'طالب السكن',
+  'طلبات السكن',
+  'طالب سكن',
+  'طلبات سكن',
+  'مستخدم السكن',
+  'طالب جديد',
+]);
+
+/**
+ * Returns true if the name is a reserved/fallback placeholder like "طالب السكن" or "طلبات السكن".
+ */
+export function isReservedPlaceholderName(raw: string): boolean {
+  const cleaned = sanitizeTextInput(raw || '', 60)
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .trim();
+  if (!cleaned) return false;
+  if (RESERVED_PLACEHOLDER_NAMES.has(cleaned)) return true;
+  return (
+    cleaned === 'طالب السكن' ||
+    cleaned === 'طلبات السكن' ||
+    cleaned.startsWith('طالب السكن ') ||
+    cleaned.startsWith('طلبات السكن ')
+  );
+}
+
 /**
  * Validates and sanitizes Student Name (Arabic only) and user-typed Dorm Room (English digits).
  */
@@ -367,6 +395,14 @@ export function validateStudentProfileInput(
       sanitizedName: '',
       sanitizedRoom: '',
       errorAr: 'من فضلك اكتب الاسم ثنائي باللغة العربية.',
+    };
+  }
+  if (isReservedPlaceholderName(sanitizedName)) {
+    return {
+      valid: false,
+      sanitizedName: '',
+      sanitizedRoom: '',
+      errorAr: 'يرجى كتابة اسمك الحقيقي ثنائي باللغة العربية (غير مسموح باسم افتراضي).',
     };
   }
   if (!isArabicOnlyStudentName(sanitizedName)) {
@@ -423,6 +459,136 @@ export function validateStudentProfileInput(
     valid: true,
     sanitizedName,
     sanitizedRoom: normalizedRoom,
+  };
+}
+
+/**
+ * Strictly validates a student login attempt:
+ * - Blocks login if no registered account exists (never auto-creates a fallback "طالب السكن" account)
+ * - Blocks login if the stored account lacks a valid Arabic full name or room number
+ * - Verifies password hash strictly
+ */
+export function validateLoginAccount(
+  existingAccount: RegisteredStudentAccountRecord | undefined,
+  rawPassword: string,
+  sanitizedEmail: string
+): {
+  valid: boolean;
+  needsSignup?: boolean;
+  errorAr?: string;
+} {
+  if (!existingAccount) {
+    return {
+      valid: false,
+      needsSignup: true,
+      errorAr:
+        'هذا البريد الإلكتروني غير مسجل بعد — يجب الضغط على "إنشاء حساب" وكتابة الاسم ثنائي ورقم الغرفة أولاً.',
+    };
+  }
+
+  const profileCheck = validateStudentProfileInput(existingAccount.name, existingAccount.room);
+  if (!profileCheck.valid) {
+    return {
+      valid: false,
+      needsSignup: true,
+      errorAr:
+        'بيانات الاسم ورقم الغرفة غير مكتملة لهذا الحساب — يرجى إنشاء حساب جديد وإدخال الاسم ثنائي ورقم الغرفة ملزماً.',
+    };
+  }
+
+  const isPasswordMatch = verifyPasswordHash(
+    rawPassword,
+    sanitizedEmail,
+    existingAccount.passwordHash
+  );
+  if (!isPasswordMatch) {
+    return {
+      valid: false,
+      needsSignup: false,
+      errorAr: 'الباسورد غير صحيح لهذا البريد الإلكتروني',
+    };
+  }
+
+  return { valid: true };
+}
+
+export const PROFILE_EDIT_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (once per week)
+export const PROFILE_LAST_EDITED_AT_KEY = 'sakan_profile_last_edited_at_v1';
+export const OWNER_EXEMPT_EMAIL = 'yamenelrays1@gmail.com';
+
+/**
+ * Returns true if the email belongs to the app owner/supervisor account,
+ * which is exempt from delivery fees and from the weekly profile edit cooldown.
+ */
+export function isOwnerAccountEmail(email?: string | null): boolean {
+  if (!email || typeof email !== 'string') return false;
+  return email.trim().toLowerCase() === OWNER_EXEMPT_EMAIL;
+}
+
+/**
+ * Evaluates whether a student is allowed to edit their Name and Room (once every 7 days).
+ * First edit is always allowed (lastEditedAtMs === null or <= 0).
+ * The owner account (yamenelrays1@gmail.com) can edit anytime without cooldown.
+ */
+export function evaluateProfileEditCooldown(
+  lastEditedAtMs: number | null | undefined,
+  nowMs: number = Date.now(),
+  email?: string | null
+): {
+  canEdit: boolean;
+  nextAllowedAtMs: number;
+  remainingDays: number;
+  remainingHours: number;
+  messageAr: string;
+} {
+  if (isOwnerAccountEmail(email)) {
+    return {
+      canEdit: true,
+      nextAllowedAtMs: nowMs,
+      remainingDays: 0,
+      remainingHours: 0,
+      messageAr: 'متاح تعديل الاسم ورقم الغرفة في أي وقت لحسابك (بدون انتظار أسبوع).',
+    };
+  }
+
+  if (!lastEditedAtMs || !Number.isFinite(lastEditedAtMs) || lastEditedAtMs <= 0) {
+    return {
+      canEdit: true,
+      nextAllowedAtMs: nowMs,
+      remainingDays: 0,
+      remainingHours: 0,
+      messageAr: 'متاح تعديل الاسم ورقم الغرفة الآن (مسموح بالتعديل مرة واحدة كل أسبوع).',
+    };
+  }
+
+  const nextAllowedAtMs = lastEditedAtMs + PROFILE_EDIT_COOLDOWN_MS;
+  const remainingMs = nextAllowedAtMs - nowMs;
+
+  if (remainingMs <= 0) {
+    return {
+      canEdit: true,
+      nextAllowedAtMs: nowMs,
+      remainingDays: 0,
+      remainingHours: 0,
+      messageAr: 'متاح تعديل الاسم ورقم الغرفة الآن (مسموح بالتعديل مرة واحدة كل أسبوع).',
+    };
+  }
+
+  const totalHours = Math.ceil(remainingMs / (60 * 60 * 1000));
+  const remainingDays = Math.floor(totalHours / 24);
+  const remainingHours = totalHours % 24;
+
+  const parts: string[] = [];
+  if (remainingDays > 0) parts.push(`${remainingDays} يوم`);
+  if (remainingHours > 0) parts.push(`${remainingHours} ساعة`);
+  const durationLabel = parts.length > 0 ? parts.join(' و ') : 'أقل من ساعة';
+
+  return {
+    canEdit: false,
+    nextAllowedAtMs,
+    remainingDays,
+    remainingHours,
+    messageAr: `يمكنك تعديل الاسم والغرفة مرة واحدة كل أسبوع — متبقي ${durationLabel}.`,
   };
 }
 

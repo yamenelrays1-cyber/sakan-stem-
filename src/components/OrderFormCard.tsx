@@ -7,7 +7,11 @@ import {
   type SyrianMenuOption,
 } from '../types/orders';
 import { validateOrderItemInput, findSyrianMenuItem } from '../utils/orderAggregator';
-import { normalizeDormRoomInput, toEnglishDigits } from '../utils/emailOtpService';
+import {
+  isReservedPlaceholderName,
+  normalizeDormRoomInput,
+  toEnglishDigits,
+} from '../utils/emailOtpService';
 
 export const SAVED_STUDENT_NAME_KEY = 'sakan_saved_student_name_v10';
 export const SAVED_STUDENT_ROOM_KEY = 'sakan_saved_student_room_v10';
@@ -74,9 +78,12 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
   onAddOrder,
 }) => {
   const [roommateName, setRoommateName] = useState<string>(() => {
-    if (savedStudentName) return savedStudentName;
+    if (savedStudentName && !isReservedPlaceholderName(savedStudentName)) {
+      return savedStudentName;
+    }
     try {
-      return localStorage.getItem(SAVED_STUDENT_NAME_KEY) || '';
+      const stored = localStorage.getItem(SAVED_STUDENT_NAME_KEY) || '';
+      return isReservedPlaceholderName(stored) ? '' : stored;
     } catch {
       return '';
     }
@@ -148,8 +155,9 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
 
   useEffect(() => {
     try {
-      if (roommateName.trim()) {
-        localStorage.setItem(SAVED_STUDENT_NAME_KEY, roommateName.trim());
+      const trimmed = roommateName.trim();
+      if (trimmed && !isReservedPlaceholderName(trimmed)) {
+        localStorage.setItem(SAVED_STUDENT_NAME_KEY, trimmed);
       }
     } catch {
       // ignore
@@ -168,7 +176,9 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
   }, [roomNumber]);
 
   const normalizedActiveRoom = normalizeDormRoomInput(roomNumber);
-  const hasSavedProfile = Boolean(roommateName.trim() && normalizedActiveRoom);
+  const hasSavedProfile = Boolean(
+    roommateName.trim() && !isReservedPlaceholderName(roommateName) && normalizedActiveRoom
+  );
 
   const numericUnitPrice = Number(unitPrice) > 0 ? Number(unitPrice) : 0;
   const lineTotal = Math.round(quantity * numericUnitPrice * 100) / 100;
@@ -230,7 +240,7 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
 
     const addedSummary = `${validation.sanitized.quantity} × ${validation.sanitized.itemName}`;
     setSuccessMessage(
-      `تمت إضافة (${addedSummary}) لطلباتك — تقدر تضيف طلب تاني أو تحدد المبلغ اللي هتجهزه وتبعت الطلب تحت.`
+      `تمت إضافة (${addedSummary}) لقائمتك — لسه متبعتش للمشرف، لما تخلص اضغط على زر «إرسال الطلب للمشرف» تحت علشان يوصله ويتحفظ.`
     );
     setQuantity(1);
     setIsEditingProfileInline(false);

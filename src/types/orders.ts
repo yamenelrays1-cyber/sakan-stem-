@@ -70,8 +70,10 @@ export interface RoommateOrderItem {
   paymentMethod: PaymentMethod;
   cashPaidAmount: number;
   isPaid: boolean;
+  isChangeReturned?: boolean;
   isPurchased: boolean;
   isDelivered?: boolean;
+  isDeliveryExempt?: boolean;
   notes: string;
   createdAt: string;
   updatedAt: string;
@@ -125,6 +127,7 @@ export interface RoommateFinancialSummary {
   changeDue: number;
   remainingUnpaid: number;
   isFullyPaid: boolean;
+  isChangeReturned: boolean;
   isDelivered: boolean;
   items: RoommateOrderItem[];
 }
@@ -139,8 +142,29 @@ export interface SessionFinancialSummary {
   totalCashOrdersAmount: number;
   totalDigitalOrdersAmount: number;
   totalCashCollected: number;
+  totalDigitalCollected: number;
+  unpaidCashAmount: number;
+  unpaidDigitalAmount: number;
+  totalDeliveryExpected: number;
+  totalDeliveryCollected: number;
   totalChangeToReturn: number;
   cashShortfall: number;
+}
+
+export interface SupervisorEditedItemDraft {
+  id?: string;
+  itemName: string;
+  quantity: number;
+  unitPrice: number;
+}
+
+export interface SupervisorStudentEditDraft {
+  roommateName: string;
+  roomNumber: string;
+  paymentMethod: PaymentMethod;
+  isFullyPaid: boolean;
+  cashPaidAmount: number;
+  items: SupervisorEditedItemDraft[];
 }
 
 export interface SyrianMenuOption {

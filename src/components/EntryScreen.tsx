@@ -21,10 +21,10 @@ import {
   validateEmailInput,
   validatePasswordInput,
   validateStudentProfileInput,
+  validateLoginAccount,
   evaluateAttemptRateLimit,
   createVerifiedSessionPayload,
   hashPassword,
-  verifyPasswordHash,
   type RegisteredStudentAccountRecord,
 } from '../utils/emailOtpService';
 
@@ -216,16 +216,16 @@ export function loadRegisteredAccounts(): Record<string, StoredStudentAccount> {
         const cleanName = sanitizeTextInput(String(rec.name || ''), 60);
         const cleanRoom = normalizeDormRoomInput(String(rec.room || ''));
         const passwordHash = typeof rec.passwordHash === 'string' ? rec.passwordHash : '';
+        const profileValid = validateStudentProfileInput(cleanName, cleanRoom);
         if (
           cleanEmail &&
-          cleanName &&
-          cleanRoom &&
+          profileValid.valid &&
           passwordHash.startsWith('sakan_hash_v1$')
         ) {
           safeMap[cleanEmail] = {
             email: cleanEmail,
-            name: cleanName,
-            room: cleanRoom as DormRoom,
+            name: profileValid.sanitizedName,
+            room: profileValid.sanitizedRoom as DormRoom,
             passwordHash,
             createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : Date.now(),
             updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : Date.now(),
@@ -299,6 +299,7 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
   const [name, setName] = useState<string>('');
   const [room, setRoom] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+  const [loginNeedsSignup, setLoginNeedsSignup] = useState<boolean>(false);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
 
   const [isLampOn, setIsLampOn] = useState<boolean>(false);
@@ -537,10 +538,11 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
     }
   };
 
-  // 2. Login Submit (تسجيل الدخول: الإيميل + الباسورد فقط)
+  // 2. Login Submit (تسجيل الدخول: يتطلب حساب مسجل بالاسم الثنائي ورقم الغرفة — ممنوع الدخول بحساب غير مسجل)
   const handleLoginSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setSuccessNotice(null);
+    setLoginNeedsSignup(false);
 
     const now = Date.now();
     if (authLockedUntilMs > now) {
@@ -565,43 +567,26 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
       const accounts = loadRegisteredAccounts();
       const existingAccount = accounts[emailCheck.sanitized];
 
-      const effectiveName =
-        existingAccount?.name ||
-        sanitizeTextInput(name, 60) ||
-        'طالب السكن';
-      const effectiveRoom =
-        existingAccount?.room ||
-        (normalizeDormRoomInput(room) as DormRoom) ||
-        ('غرفة 404' as DormRoom);
-
-      let activeAccount: StoredStudentAccount;
-
-      if (existingAccount) {
-        const isPasswordMatch = verifyPasswordHash(
-          password,
-          emailCheck.sanitized,
-          existingAccount.passwordHash
-        );
-        if (!isPasswordMatch) {
-          recordFailedAttemptAndSetError('الباسورد غير صحيح لهذا البريد الإلكتروني');
+      const loginCheck = validateLoginAccount(existingAccount, password, emailCheck.sanitized);
+      if (!loginCheck.valid || !existingAccount) {
+        if (loginCheck.needsSignup) {
+          setLoginNeedsSignup(true);
+          setError(
+            loginCheck.errorAr ||
+              'هذا البريد الإلكتروني غير مسجل بعد — يجب الضغط على "إنشاء حساب" وكتابة الاسم ثنائي ورقم الغرفة ملزماً أولاً.'
+          );
           return;
         }
-        activeAccount = {
-          ...existingAccount,
-          updatedAt: Date.now(),
-        };
-      } else {
-        const passwordHash = hashPassword(password, emailCheck.sanitized);
-        const nowMs = Date.now();
-        activeAccount = {
-          email: emailCheck.sanitized,
-          name: effectiveName,
-          room: effectiveRoom,
-          passwordHash,
-          createdAt: nowMs,
-          updatedAt: nowMs,
-        };
+        recordFailedAttemptAndSetError(
+          loginCheck.errorAr || 'الباسورد غير صحيح لهذا البريد الإلكتروني'
+        );
+        return;
       }
+
+      const activeAccount: StoredStudentAccount = {
+        ...existingAccount,
+        updatedAt: Date.now(),
+      };
 
       try {
         localStorage.setItem(SAVED_STUDENT_PASSWORD_KEY, password);
@@ -610,6 +595,7 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
       }
 
       setError(null);
+      setLoginNeedsSignup(false);
       setAuthFailedAttempts(0);
       setAuthLockedUntilMs(0);
       persistActiveStudentSessionToLocalStorage(activeAccount);
@@ -645,6 +631,10 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
 
       const accounts = loadRegisteredAccounts();
       const existingAccount = accounts[emailCheck.sanitized];
+      if (!existingAccount) {
+        setError('هذا البريد الإلكتروني غير مسجل بعد — يرجى إنشاء حساب جديد وإدخال الاسم ثنائي ورقم الغرفة أولاً.');
+        return;
+      }
 
       setError(null);
       setIsOtpVerifiedForReset(false);
@@ -1135,9 +1125,23 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                         <div
                           role="alert"
                           dir="rtl"
-                          className="p-2.5 rounded-xl bg-rose-950/80 border border-rose-500/40 text-xs font-semibold text-rose-200 text-center"
+                          className="p-2.5 rounded-xl bg-rose-950/80 border border-rose-500/40 text-xs font-semibold text-rose-200 text-center space-y-2"
                         >
-                          {error}
+                          <p>{error}</p>
+                          {loginNeedsSignup && (
+                            <button
+                              id="entry-goto-signup-from-error-btn"
+                              type="button"
+                              onClick={() => {
+                                setError(null);
+                                setLoginNeedsSignup(false);
+                                setStep('signup');
+                              }}
+                              className="inline-flex items-center justify-center px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold transition-colors cursor-pointer"
+                            >
+                              الذهاب لإنشاء حساب (إدخال الاسم والغرفة) ←
+                            </button>
+                          )}
                         </div>
                       )}
 

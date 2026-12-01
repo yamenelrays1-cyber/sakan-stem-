@@ -4,6 +4,8 @@ import {
   aggregateOrdersForMaster,
   buildCompactItemsSummary,
   buildWhatsAppShareUrl,
+  compareOrderItemsBySectionAndPrice,
+  countSandwichesAndSauces,
 } from '../utils/orderAggregator';
 
 interface OrderSummaryModalProps {
@@ -22,9 +24,16 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
   if (!isOpen) return null;
 
   const compactSummary = buildCompactItemsSummary(orders);
-  const aggregatedItems = aggregateOrdersForMaster(orders);
+  const aggregatedItems = [...aggregateOrdersForMaster(orders)].sort((a, b) =>
+    compareOrderItemsBySectionAndPrice(
+      { itemName: a.displayName, unitPrice: a.unitPrice },
+      { itemName: b.displayName, unitPrice: b.unitPrice }
+    )
+  );
+  const { sandwichesCount, saucesCount } = countSandwichesAndSauces(orders);
   const readyText = compactSummary || 'لا توجد طلبات مسجلة حالياً';
   const whatsappUrl = buildWhatsAppShareUrl(readyText);
+  const textareaRows = Math.min(13, Math.max(5, aggregatedItems.length + 4));
 
   const handleCopyText = async () => {
     if (!compactSummary) return;
@@ -57,7 +66,7 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
               📋 ملخص الطلب المجمّع
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              تجميع نفس الصنف من كل الناس في نص جاهز للنسخ أو الإرسال عبر واتساب
+              السندوتشات الأول من الأرخص للأغلى وبعدها الصوصات — تحت بعض جاهز للنسخ
             </p>
           </div>
           <button
@@ -70,7 +79,23 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
           </button>
         </div>
 
-        {/* Ready-to-copy aggregated text box (e.g. 3 شاورما، 2 كولا) */}
+        {/* Sandwiches & Sauces Totals Strip */}
+        <div className="grid grid-cols-2 gap-2.5">
+          <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-amber-900">إجمالي السندوتشات</span>
+            <span className="text-lg font-extrabold font-mono tabular-nums text-amber-900">
+              {sandwichesCount}
+            </span>
+          </div>
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-slate-700">إجمالي الصوصات</span>
+            <span className="text-lg font-extrabold font-mono tabular-nums text-slate-900">
+              {saucesCount}
+            </span>
+          </div>
+        </div>
+
+        {/* Ready-to-copy aggregated text box (stacked vertically line-by-line) */}
         <div className="space-y-1.5">
           <label
             htmlFor="order-summary-ready-textarea"
@@ -81,26 +106,34 @@ export const OrderSummaryModal: React.FC<OrderSummaryModalProps> = ({
           <textarea
             id="order-summary-ready-textarea"
             readOnly
-            rows={3}
+            rows={textareaRows}
             value={readyText}
             className="w-full p-3.5 rounded-xl bg-slate-50 border border-slate-300 text-sm sm:text-base font-extrabold text-slate-900 leading-relaxed focus:outline-none"
           />
         </div>
 
-        {/* Breakdown badges */}
+        {/* Vertically stacked breakdown list (Sandwiches cheapest->expensive, then Sauces) */}
         {aggregatedItems.length > 0 && (
           <div className="space-y-1.5">
             <div className="text-xs font-bold text-slate-600">
               تفاصيل الأصناف المجمّعة ({aggregatedItems.length}):
             </div>
-            <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto p-2 rounded-xl bg-slate-50 border border-slate-200/80">
+            <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto p-2 rounded-xl bg-slate-50 border border-slate-200/80">
               {aggregatedItems.map((item) => (
-                <span
+                <div
                   key={item.normalizedKey}
-                  className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-800 font-mono tabular-nums"
+                  className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-800"
                 >
-                  {item.totalQuantity} {item.displayName} ({item.totalCost} ج.م)
-                </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <strong className="font-mono tabular-nums text-amber-800">
+                      {item.totalQuantity} ×
+                    </strong>
+                    <span>{item.displayName}</span>
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-500">
+                    ({item.unitPrice} ج.م · الإجمالي {item.totalCost} ج.م)
+                  </span>
+                </div>
               ))}
             </div>
           </div>

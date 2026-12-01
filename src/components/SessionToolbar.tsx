@@ -86,52 +86,71 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
               <span>{!isOrdersLocked ? 'الطلبات مفتوحة' : 'الطلبات مقفولة'}</span>
             </button>
 
-            {/* الدليفري + تحديد السعر: ينور أخضر لما يتفتح */}
-            <div
-              className={`min-h-[38px] p-1 rounded-xl border inline-flex items-center gap-1.5 transition-all ${
-                isDeliveryEnabled
-                  ? 'bg-emerald-600 border-emerald-500 text-white shadow-xs'
-                  : 'bg-slate-800 border-slate-700 text-slate-300'
-              }`}
-            >
-              <button
-                id="supervisor-delivery-toggle-btn"
-                type="button"
-                onClick={handleToggleDelivery}
-                className="px-2.5 py-1 text-xs font-extrabold rounded-lg transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
+            {/* الدليفري + تحديد السعر + خانة فلوس الدليفري المتجمعة تحته */}
+            <div className="flex flex-col items-stretch gap-1">
+              <div
+                className={`min-h-[38px] p-1 rounded-xl border inline-flex items-center gap-1.5 transition-all ${
+                  isDeliveryEnabled
+                    ? 'bg-emerald-600 border-emerald-500 text-white shadow-xs'
+                    : 'bg-slate-800 border-slate-700 text-slate-300'
+                }`}
               >
-                <span
-                  className={`w-2.5 h-2.5 rounded-full ${
-                    isDeliveryEnabled ? 'bg-white animate-pulse' : 'bg-slate-500'
-                  }`}
-                />
-                <span>🛵 الدليفري</span>
-              </button>
-              <div className="flex items-center gap-1 pr-1 border-r border-white/20">
-                <input
-                  id="supervisor-delivery-fee-input"
-                  type="number"
-                  min="0"
-                  step="0.5"
-                  aria-label="سعر الدليفري"
-                  value={feeInput}
-                  onChange={(e) => handleFeeInputChange(e.target.value)}
-                  onBlur={() => {
-                    const parsed = Number(feeInput);
-                    const valid =
-                      Number.isFinite(parsed) && parsed >= 0
-                        ? Math.round(parsed * 100) / 100
-                        : 0;
-                    setFeeInput(String(valid));
-                    onUpdateDeliverySettings(isDeliveryEnabled, valid);
-                  }}
-                  className={`w-14 h-7 px-1.5 text-center font-mono tabular-nums text-xs font-extrabold rounded-lg focus:outline-none ${
-                    isDeliveryEnabled
-                      ? 'bg-white text-emerald-950'
-                      : 'bg-slate-900 text-slate-200 border border-slate-700'
-                  }`}
-                />
-                <span className="text-[11px] font-bold pl-1">ج.م</span>
+                <button
+                  id="supervisor-delivery-toggle-btn"
+                  type="button"
+                  onClick={handleToggleDelivery}
+                  className="px-2.5 py-1 text-xs font-extrabold rounded-lg transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full ${
+                      isDeliveryEnabled ? 'bg-white animate-pulse' : 'bg-slate-500'
+                    }`}
+                  />
+                  <span>🛵 الدليفري</span>
+                </button>
+                <div className="flex items-center gap-1 pr-1 border-r border-white/20">
+                  <input
+                    id="supervisor-delivery-fee-input"
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    aria-label="سعر الدليفري"
+                    value={feeInput}
+                    onChange={(e) => handleFeeInputChange(e.target.value)}
+                    onBlur={() => {
+                      const parsed = Number(feeInput);
+                      const valid =
+                        Number.isFinite(parsed) && parsed >= 0
+                          ? Math.round(parsed * 100) / 100
+                          : 0;
+                      setFeeInput(String(valid));
+                      onUpdateDeliverySettings(isDeliveryEnabled, valid);
+                    }}
+                    className={`w-14 h-7 px-1.5 text-center font-mono tabular-nums text-xs font-extrabold rounded-lg focus:outline-none ${
+                      isDeliveryEnabled
+                        ? 'bg-white text-emerald-950'
+                        : 'bg-slate-900 text-slate-200 border border-slate-700'
+                    }`}
+                  />
+                  <span className="text-[11px] font-bold pl-1">ج.م</span>
+                </div>
+              </div>
+
+              <div
+                id="supervisor-delivery-collected-box"
+                className="px-2.5 py-1 rounded-lg bg-amber-50/80 border border-amber-200/80 text-[11px] font-bold text-amber-900 flex items-center justify-between gap-2 whitespace-nowrap"
+              >
+                <span>فلوس الدليفري المتجمعة:</span>
+                <span className="font-mono tabular-nums font-extrabold">
+                  {financials.totalDeliveryCollected} ج.م
+                  {financials.totalDeliveryExpected > 0 &&
+                    financials.totalDeliveryExpected !== financials.totalDeliveryCollected && (
+                      <span className="font-normal opacity-80">
+                        {' '}
+                        (من {financials.totalDeliveryExpected})
+                      </span>
+                    )}
+                </span>
               </div>
             </div>
 
@@ -197,32 +216,46 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
           </div>
         </div>
 
-        {/* 4-Column Financial Summary Strip for the Master */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3 pt-2 border-t border-slate-100">
-          <div className="p-2.5 sm:p-3.5 rounded-xl bg-slate-50 border border-slate-200/80">
-            <div className="text-[11px] sm:text-xs text-slate-500">إجمالي المطلوب كله</div>
-            <div className="text-base sm:text-xl font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+        {/* 6-Column Financial Summary Strip (الكاش + فودافون كاش المستلم + المطلوب تحصيله كاش وفودافون كاش = الإجمالي) */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-2.5 pt-2 border-t border-slate-100">
+          <div className="p-2.5 sm:p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+            <div className="text-[11px] text-slate-500">إجمالي المطلوب كله</div>
+            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5">
               {financials.grandTotal} <span className="text-xs font-normal text-slate-500">ج.م</span>
             </div>
           </div>
 
-          <div className="p-2.5 sm:p-3.5 rounded-xl bg-slate-50 border border-slate-200/80">
-            <div className="text-[11px] sm:text-xs text-slate-500">الكاش المستلم فعلياً</div>
-            <div className="text-base sm:text-xl font-bold font-mono tabular-nums text-emerald-700 mt-0.5">
+          <div className="p-2.5 sm:p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+            <div className="text-[11px] text-slate-500">الكاش المستلم فعلياً</div>
+            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-emerald-700 mt-0.5">
               {financials.totalCashCollected} <span className="text-xs font-normal text-slate-500">ج.م</span>
             </div>
           </div>
 
-          <div className="p-2.5 sm:p-3.5 rounded-xl bg-slate-50 border border-slate-200/80">
-            <div className="text-[11px] sm:text-xs text-slate-500">مطلوب تحصيله (لسه مدفعوش)</div>
-            <div className="text-base sm:text-xl font-bold font-mono tabular-nums text-rose-700 mt-0.5">
-              {financials.cashShortfall} <span className="text-xs font-normal text-slate-500">ج.م</span>
+          <div className="p-2.5 sm:p-3 rounded-xl bg-rose-50/80 border border-rose-200/80">
+            <div className="text-[11px] text-rose-800 font-medium">فودافون كاش المستلم</div>
+            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-rose-700 mt-0.5">
+              {financials.totalDigitalCollected} <span className="text-xs font-normal text-rose-600">ج.م</span>
             </div>
           </div>
 
-          <div className="p-2.5 sm:p-3.5 rounded-xl bg-amber-50/70 border border-amber-200/80">
-            <div className="text-[11px] sm:text-xs text-amber-900 font-medium">إجمالي الباقي للطلاب</div>
-            <div className="text-base sm:text-xl font-bold font-mono tabular-nums text-amber-900 mt-0.5">
+          <div className="p-2.5 sm:p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+            <div className="text-[11px] text-slate-500">مطلوب تحصيله (كاش)</div>
+            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-amber-800 mt-0.5">
+              {financials.unpaidCashAmount} <span className="text-xs font-normal text-slate-500">ج.م</span>
+            </div>
+          </div>
+
+          <div className="p-2.5 sm:p-3 rounded-xl bg-rose-50/60 border border-rose-200/80">
+            <div className="text-[11px] text-rose-800 font-medium">مطلوب تحصيله (فودافون كاش)</div>
+            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-rose-700 mt-0.5">
+              {financials.unpaidDigitalAmount} <span className="text-xs font-normal text-rose-600">ج.م</span>
+            </div>
+          </div>
+
+          <div className="p-2.5 sm:p-3 rounded-xl bg-amber-50/70 border border-amber-200/80">
+            <div className="text-[11px] text-amber-900 font-medium">إجمالي الباقي للطلاب</div>
+            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-amber-900 mt-0.5">
               {financials.totalChangeToReturn} <span className="text-xs font-normal text-amber-700">ج.م</span>
             </div>
           </div>

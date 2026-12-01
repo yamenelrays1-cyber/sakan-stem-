@@ -6,6 +6,9 @@ import {
   calculateRoommateSummaries,
   calculateSessionFinancials,
   validateOrderItemInput,
+  mergeDraftItemIntoCart,
+  prepareOrdersForSupervisorSubmission,
+  filterOrdersAfterClearEpoch,
 } from './orderAggregator.ts';
 import { DORM_ROOMS, type RoommateOrderItem } from '../types/orders.ts';
 
@@ -30,9 +33,10 @@ function createMockOrder(overrides: Partial<RoommateOrderItem>): RoommateOrderIt
     isPaid: overrides.isPaid ?? true,
     isPurchased: overrides.isPurchased ?? false,
     isDelivered: overrides.isDelivered ?? false,
+    isDeliveryExempt: overrides.isDeliveryExempt ?? false,
     notes: overrides.notes ?? '',
-    createdAt: '2026-10-18T14:00:00Z',
-    updatedAt: '2026-10-18T14:00:00Z',
+    createdAt: overrides.createdAt ?? '2026-10-18T14:00:00Z',
+    updatedAt: overrides.updatedAt ?? '2026-10-18T14:00:00Z',
   };
 }
 
@@ -175,14 +179,14 @@ test('verifyMasterPasscode accepts only 0902', async () => {
 
 test('MQTT topic helpers format sakan_app/{roomCode}/orders/{orderId} and wildcard correctly', async () => {
   const { getOrderTopic, getOrdersWildcardTopic, DEFAULT_ROOM_CODE } = await import('../lib/mqttSync.ts');
-  assert.equal(DEFAULT_ROOM_CODE, 'sakan-orders-2026-clean-v5');
+  assert.equal(DEFAULT_ROOM_CODE, 'sakan-orders-2026-clean-v10');
   assert.equal(
-    getOrderTopic('sakan-orders-2026-clean-v5', 'ord_123'),
-    'sakan_app/sakan-orders-2026-clean-v5/orders/ord_123'
+    getOrderTopic('sakan-orders-2026-clean-v10', 'ord_123'),
+    'sakan_app/sakan-orders-2026-clean-v10/orders/ord_123'
   );
   assert.equal(
-    getOrdersWildcardTopic('sakan-orders-2026-clean-v5'),
-    'sakan_app/sakan-orders-2026-clean-v5/orders/+'
+    getOrdersWildcardTopic('sakan-orders-2026-clean-v10'),
+    'sakan_app/sakan-orders-2026-clean-v10/orders/+'
   );
 });
 
@@ -521,22 +525,30 @@ test('Session status lifecycle cycles open -> sent -> arrived -> open and locks 
   assert.equal(canModifyOrdersInSession('arrived'), false);
 });
 
-test('buildCompactItemsSummary aggregates identical items into "3 شاورما، 2 كولا" format and buildWhatsAppShareUrl encodes wa.me URL', async () => {
+test('buildCompactItemsSummary aggregates identical items vertically line-by-line sorted sandwiches cheapest->expensive then sauces with totals', async () => {
   const { buildCompactItemsSummary, buildWhatsAppShareUrl } = await import(
     './orderAggregator.ts'
   );
 
   const items: RoommateOrderItem[] = [
-    createMockOrder({ id: 's1', itemName: 'شاورما', quantity: 2 }),
-    createMockOrder({ id: 's2', itemName: 'كولا', quantity: 2 }),
-    createMockOrder({ id: 's3', itemName: 'شاورما', quantity: 1 }),
+    createMockOrder({ id: 's1', itemName: 'شاورما', quantity: 2, unitPrice: 40 }),
+    createMockOrder({ id: 's2', itemName: 'كولا', quantity: 2, unitPrice: 15 }),
+    createMockOrder({ id: 's3', itemName: 'شاورما', quantity: 1, unitPrice: 40 }),
   ];
 
+  const expected = [
+    '2 كولا',
+    '3 شاورما',
+    '────────────────────',
+    'إجمالي السندوتشات: 5',
+    'إجمالي الصوصات: 0',
+  ].join('\n');
+
   const summary = buildCompactItemsSummary(items);
-  assert.equal(summary, '3 شاورما، 2 كولا');
+  assert.equal(summary, expected);
 
   const waUrl = buildWhatsAppShareUrl(summary);
-  assert.equal(waUrl, `https://wa.me/?text=${encodeURIComponent('3 شاورما، 2 كولا')}`);
+  assert.equal(waUrl, `https://wa.me/?text=${encodeURIComponent(expected)}`);
 });
 
 test('validateHouseJoinCode accepts only the valid house join code (404410)', async () => {
@@ -547,4 +559,511 @@ test('validateHouseJoinCode accepts only the valid house join code (404410)', as
   assert.equal(validateHouseJoinCode('', '404410').valid, false);
 });
 
+test('calculateSessionFinancials reconciles totalCashCollected + totalDigitalCollected + cashShortfall === grandTotal and preserves changeDue after isPaid=true', () => {
+  const orders: RoommateOrderItem[] = [
+    createMockOrder({
+      id: 'c1',
+      roommateName: 'أحمد سامي',
+      roomNumber: 'غرفة 404',
+      itemName: 'بطاطس',
+      quantity: 2,
+      unitPrice: 30, // 60 EGP
+      paymentMethod: 'cash',
+      cashPaidAmount: 100, // handed 100 EGP -> 40 EGP change owed
+      isPaid: true, // Supervisor clicked استلمت الفلوس
+      isChangeReturned: false,
+    }),
+    createMockOrder({
+      id: 'v1',
+      roommateName: 'محمود علي',
+      roomNumber: 'غرفة 405',
+      itemName: 'بطاطس موتزريلا',
+      quantity: 2,
+      unitPrice: 45, // 90 EGP
+      paymentMethod: 'wallet',
+      cashPaidAmount: 0,
+      isPaid: true, // Paid via Vodafone Cash
+    }),
+    createMockOrder({
+      id: 'u1',
+      roommateName: 'كريم حسن',
+      roomNumber: 'غرفة 406',
+      itemName: 'بطاطس باكت',
+      quantity: 1,
+      unitPrice: 40, // 40 EGP
+      paymentMethod: 'cash',
+      cashPaidAmount: 40,
+      isPaid: false, // Still unpaid
+    }),
+  ];
 
+  const summaries = calculateRoommateSummaries(orders, 0);
+  const ahmed = summaries.find((s) => s.roommateName === 'أحمد سامي')!;
+  assert.equal(ahmed.isFullyPaid, true);
+  assert.equal(ahmed.changeDue, 40);
+  assert.equal(ahmed.isChangeReturned, false);
+
+  const financials = calculateSessionFinancials(orders, 0);
+  assert.equal(financials.grandTotal, 190);
+  assert.equal(financials.totalCashCollected, 60);
+  assert.equal(financials.totalDigitalCollected, 90);
+  assert.equal(financials.cashShortfall, 40);
+  assert.equal(
+    financials.totalCashCollected + financials.totalDigitalCollected + financials.cashShortfall,
+    financials.grandTotal
+  );
+  assert.equal(financials.totalChangeToReturn, 40);
+
+  // Once Supervisor returns change (cashPaidAmount = 60 / isChangeReturned = true), changeDue becomes 0
+  const afterReturn = orders.map((o) =>
+    o.id === 'c1' ? { ...o, cashPaidAmount: 60, isChangeReturned: true } : o
+  );
+  const financialsAfterReturn = calculateSessionFinancials(afterReturn, 0);
+  assert.equal(financialsAfterReturn.totalChangeToReturn, 0);
+});
+
+test('validateOrderItemInput strictly rejects reserved placeholder names like طالب السكن and طلبات السكن', () => {
+  const placeholder1 = validateOrderItemInput({
+    roommateName: 'طالب السكن',
+    roomNumber: '404',
+    itemName: 'بطاطس وسط',
+    category: 'snacks',
+    quantity: 1,
+    unitPrice: 30,
+    paymentMethod: 'cash',
+    cashPaidAmount: 30,
+    notes: '',
+  });
+  assert.equal(placeholder1.valid, false);
+
+  const placeholder2 = validateOrderItemInput({
+    roommateName: 'طلبات السكن',
+    roomNumber: '404',
+    itemName: 'بطاطس وسط',
+    category: 'snacks',
+    quantity: 1,
+    unitPrice: 30,
+    paymentMethod: 'cash',
+    cashPaidAmount: 30,
+    notes: '',
+  });
+  assert.equal(placeholder2.valid, false);
+});
+
+test('calculateSessionFinancials separates unpaidCashAmount and unpaidDigitalAmount (Vodafone Cash) accurately', () => {
+  const orders: RoommateOrderItem[] = [
+    createMockOrder({
+      id: 'uc1',
+      roommateName: 'أحمد سامي',
+      roomNumber: 'غرفة 404',
+      itemName: 'بطاطس وسط',
+      quantity: 2,
+      unitPrice: 30, // 60 EGP unpaid cash
+      paymentMethod: 'cash',
+      cashPaidAmount: 60,
+      isPaid: false,
+    }),
+    createMockOrder({
+      id: 'uv1',
+      roommateName: 'محمود علي',
+      roomNumber: 'غرفة 405',
+      itemName: 'بطاطس موتزريلا كبير',
+      quantity: 2,
+      unitPrice: 45, // 90 EGP unpaid Vodafone Cash
+      paymentMethod: 'wallet',
+      cashPaidAmount: 0,
+      isPaid: false,
+    }),
+    createMockOrder({
+      id: 'pv1',
+      roommateName: 'كريم حسن',
+      roomNumber: 'غرفة 406',
+      itemName: 'بطاطس كبير',
+      quantity: 1,
+      unitPrice: 35, // 35 EGP paid Vodafone Cash
+      paymentMethod: 'wallet',
+      cashPaidAmount: 0,
+      isPaid: true,
+    }),
+  ];
+
+  const financials = calculateSessionFinancials(orders, 0);
+  assert.equal(financials.grandTotal, 185);
+  assert.equal(financials.totalCashCollected, 0);
+  assert.equal(financials.totalDigitalCollected, 35);
+  assert.equal(financials.unpaidCashAmount, 60);
+  assert.equal(financials.unpaidDigitalAmount, 90);
+  assert.equal(financials.cashShortfall, 150);
+  assert.equal(
+    financials.totalCashCollected +
+      financials.totalDigitalCollected +
+      financials.unpaidCashAmount +
+      financials.unpaidDigitalAmount,
+    financials.grandTotal
+  );
+});
+
+test('aggregateOrdersForMaster, countSandwichesAndSauces, and buildCompactItemsSummary sort Sandwiches cheapest->most expensive first, then Sauces with totals', async () => {
+  const { buildCompactItemsSummary, countSandwichesAndSauces } = await import(
+    './orderAggregator.ts'
+  );
+
+  const mixedOrders: RoommateOrderItem[] = [
+    createMockOrder({ id: 'o1', itemName: 'صوص تكساس', quantity: 2, unitPrice: 15 }),
+    createMockOrder({ id: 'o2', itemName: 'بطاطس موتزريلا كبير', quantity: 1, unitPrice: 45 }),
+    createMockOrder({ id: 'o3', itemName: 'تومية وسط', quantity: 3, unitPrice: 5 }),
+    createMockOrder({ id: 'o4', itemName: 'بطاطس كبير', quantity: 2, unitPrice: 35 }),
+    createMockOrder({ id: 'o5', itemName: 'تومية كبير', quantity: 1, unitPrice: 10 }),
+    createMockOrder({ id: 'o6', itemName: 'بطاطس وسط', quantity: 4, unitPrice: 30 }),
+    createMockOrder({ id: 'o7', itemName: 'بطاطس موتزريلا وسط', quantity: 1, unitPrice: 40 }),
+  ];
+
+  const counts = countSandwichesAndSauces(mixedOrders);
+  assert.deepEqual(counts, { sandwichesCount: 8, saucesCount: 6, totalCount: 14 });
+
+  const aggregated = aggregateOrdersForMaster(mixedOrders);
+  assert.deepEqual(
+    aggregated.map((a) => a.displayName),
+    [
+      'بطاطس وسط',
+      'بطاطس كبير',
+      'بطاطس موتزريلا وسط',
+      'بطاطس موتزريلا كبير',
+      'تومية وسط',
+      'تومية كبير',
+      'صوص تكساس',
+    ]
+  );
+
+  const compact = buildCompactItemsSummary(mixedOrders);
+  assert.equal(
+    compact,
+    [
+      '4 بطاطس وسط',
+      '2 بطاطس كبير',
+      '1 بطاطس موتزريلا وسط',
+      '1 بطاطس موتزريلا كبير',
+      '3 تومية وسط',
+      '1 تومية كبير',
+      '2 صوص تكساس',
+      '────────────────────',
+      'إجمالي السندوتشات: 8',
+      'إجمالي الصوصات: 6',
+    ].join('\n')
+  );
+});
+
+test('calculateSessionFinancials tracks totalDeliveryCollected vs totalDeliveryExpected accurately', () => {
+  const orders: RoommateOrderItem[] = [
+    createMockOrder({
+      id: 'd1',
+      roommateName: 'أحمد سامي',
+      roomNumber: 'غرفة 404',
+      itemName: 'بطاطس وسط',
+      quantity: 1,
+      unitPrice: 30,
+      paymentMethod: 'cash',
+      cashPaidAmount: 35,
+      isPaid: true,
+    }),
+    createMockOrder({
+      id: 'd2',
+      roommateName: 'كريم حسن',
+      roomNumber: 'غرفة 405',
+      itemName: 'بطاطس كبير',
+      quantity: 1,
+      unitPrice: 35,
+      paymentMethod: 'wallet',
+      cashPaidAmount: 0,
+      isPaid: true,
+    }),
+    createMockOrder({
+      id: 'd3',
+      roommateName: 'محمود علي',
+      roomNumber: 'غرفة 406',
+      itemName: 'بطاطس وسط',
+      quantity: 1,
+      unitPrice: 30,
+      paymentMethod: 'cash',
+      cashPaidAmount: 35,
+      isPaid: false,
+    }),
+  ];
+
+  // Delivery fee 5 EGP per student -> 3 students total = 15 expected, 2 paid = 10 collected
+  const financials = calculateSessionFinancials(orders, 5);
+  assert.equal(financials.totalDeliveryExpected, 15);
+  assert.equal(financials.totalDeliveryCollected, 10);
+});
+
+test('applySupervisorStudentEdits updates items, adds new items, deletes removed items, undoes isPaid, and updates paid cash cleanly', async () => {
+  const { applySupervisorStudentEdits } = await import('./orderAggregator.ts');
+
+  const orders: RoommateOrderItem[] = [
+    createMockOrder({
+      id: 'e1',
+      roommateName: 'إبراهيم حسين',
+      roomNumber: 'غرفة 407',
+      itemName: 'بطاطس وسط',
+      quantity: 1,
+      unitPrice: 30,
+      paymentMethod: 'cash',
+      cashPaidAmount: 100,
+      isPaid: true,
+    }),
+    createMockOrder({
+      id: 'e2',
+      roommateName: 'إبراهيم حسين',
+      roomNumber: 'غرفة 407',
+      itemName: 'تومية وسط',
+      quantity: 1,
+      unitPrice: 5,
+      paymentMethod: 'cash',
+      cashPaidAmount: 0,
+      isPaid: true,
+    }),
+  ];
+
+  const [summary] = calculateRoommateSummaries(orders, 0);
+  const res = applySupervisorStudentEdits(summary, {
+    roommateName: 'إبراهيم حسين',
+    roomNumber: 'غرفة 408',
+    paymentMethod: 'cash',
+    isFullyPaid: false, // Supervisor undid paid status
+    cashPaidAmount: 85, // Updated paid cash
+    items: [
+      { id: 'e1', itemName: 'بطاطس موتزريلا وسط', quantity: 2, unitPrice: 40 }, // Edited
+      // e2 removed -> should appear in deletedOrderIds
+      { itemName: 'تومية كبير', quantity: 1, unitPrice: 10 }, // Newly added
+    ],
+  });
+
+  assert.equal(res.valid, true);
+  assert.deepEqual(res.deletedOrderIds, ['e2']);
+  assert.equal(res.updatedOrders.length, 1);
+  assert.equal(res.updatedOrders[0].itemName, 'بطاطس موتزريلا وسط');
+  assert.equal(res.updatedOrders[0].quantity, 2);
+  assert.equal(res.updatedOrders[0].unitPrice, 40);
+  assert.equal(res.updatedOrders[0].roomNumber, 'غرفة 408');
+  assert.equal(res.updatedOrders[0].isPaid, false);
+  assert.equal(res.updatedOrders[0].cashPaidAmount, 85);
+
+  assert.equal(res.addedOrders.length, 1);
+  assert.equal(res.addedOrders[0].itemName, 'تومية كبير');
+  assert.equal(res.addedOrders[0].cashPaidAmount, 0);
+  assert.equal(res.addedOrders[0].isPaid, false);
+});
+
+test('shouldApplyRemoteToggleUpdate blocks stale server/MQTT/Firestore echoes after Supervisor clicks toggle', async () => {
+  const { shouldApplyRemoteToggleUpdate, SUPERVISOR_LOCAL_TOGGLE_GUARD_MS } = await import(
+    './orderAggregator.ts'
+  );
+
+  const clickTime = 1_700_000_000_000;
+
+  // Within guard window (e.g., 500ms after clicking), stale server echo MUST be rejected
+  assert.equal(
+    shouldApplyRemoteToggleUpdate({
+      incomingUpdatedAtMs: clickTime + 100,
+      lastKnownUpdatedAtMs: clickTime,
+      lastLocalWriteMs: clickTime,
+      nowMs: clickTime + 500,
+    }),
+    false
+  );
+
+  // After guard window, a cold server (timestamp 0) or older timestamp MUST still be rejected
+  assert.equal(
+    shouldApplyRemoteToggleUpdate({
+      incomingUpdatedAtMs: 0,
+      lastKnownUpdatedAtMs: clickTime,
+      lastLocalWriteMs: clickTime,
+      nowMs: clickTime + SUPERVISOR_LOCAL_TOGGLE_GUARD_MS + 1000,
+    }),
+    false
+  );
+
+  // After guard window, a genuinely newer update from another Supervisor device IS accepted
+  assert.equal(
+    shouldApplyRemoteToggleUpdate({
+      incomingUpdatedAtMs: clickTime + SUPERVISOR_LOCAL_TOGGLE_GUARD_MS + 500,
+      lastKnownUpdatedAtMs: clickTime,
+      lastLocalWriteMs: clickTime,
+      nowMs: clickTime + SUPERVISOR_LOCAL_TOGGLE_GUARD_MS + 1000,
+    }),
+    true
+  );
+});
+
+test('evaluateProfileEditCooldown allows first edit, blocks edits for 7 days, then re-enables after 7 days', async () => {
+  const { evaluateProfileEditCooldown, PROFILE_EDIT_COOLDOWN_MS } = await import(
+    './emailOtpService.ts'
+  );
+
+  const now = 1_700_000_000_000;
+
+  // Never edited before -> allowed
+  const first = evaluateProfileEditCooldown(null, now);
+  assert.equal(first.canEdit, true);
+
+  // Edited 2 days ago -> blocked with 5 days remaining
+  const twoDaysMs = 2 * 24 * 60 * 60 * 1000;
+  const blocked = evaluateProfileEditCooldown(now - twoDaysMs, now);
+  assert.equal(blocked.canEdit, false);
+  assert.equal(blocked.remainingDays, 5);
+
+  // Edited 7+ days ago -> allowed again
+  const afterWeek = evaluateProfileEditCooldown(now - PROFILE_EDIT_COOLDOWN_MS - 1000, now);
+  assert.equal(afterWeek.canEdit, true);
+});
+
+test('mergeDraftItemIntoCart merges same item and price locally and keeps different prices separate', () => {
+  const first = createMockOrder({ id: 'd1', itemName: 'شيبسي', unitPrice: 15, quantity: 1 });
+  const sameAlias = createMockOrder({ id: 'd2', itemName: 'شبسي', unitPrice: 15, quantity: 2 });
+  const diffPrice = createMockOrder({ id: 'd3', itemName: 'شيبسي', unitPrice: 20, quantity: 1 });
+
+  let cart = mergeDraftItemIntoCart([], first);
+  cart = mergeDraftItemIntoCart(cart, sameAlias);
+  assert.equal(cart.length, 1);
+  assert.equal(cart[0].quantity, 3);
+
+  cart = mergeDraftItemIntoCart(cart, diffPrice);
+  assert.equal(cart.length, 2);
+});
+
+test('prepareOrdersForSupervisorSubmission merges drafts into sent orders and computes exact totals', () => {
+  const sent = [
+    createMockOrder({
+      id: 's1',
+      itemName: 'بطاطس سوري',
+      unitPrice: 35,
+      quantity: 1,
+      isPaid: false,
+      isPurchased: false,
+      cashPaidAmount: 40,
+    }),
+  ];
+  const drafts = [
+    createMockOrder({
+      id: 'd1',
+      itemName: 'بطاطس سوري',
+      unitPrice: 35,
+      quantity: 1,
+      isPaid: false,
+      cashPaidAmount: 0,
+    }),
+    createMockOrder({
+      id: 'd2',
+      itemName: 'ثومية',
+      unitPrice: 10,
+      quantity: 2,
+      isPaid: false,
+      cashPaidAmount: 0,
+    }),
+  ];
+
+  const result = prepareOrdersForSupervisorSubmission({
+    sentOrders: sent,
+    draftOrders: drafts,
+    paymentMethod: 'cash',
+    totalPreparedCash: 100,
+    activeDeliveryFee: 5,
+    nowIso: '2026-12-01T12:00:00.000Z',
+  });
+
+  // 2×35 + 2×10 = 90 items + 5 delivery = 95 required, 100 prepared cash
+  assert.equal(result.mergedAllSentOrders.length, 2);
+  assert.equal(result.totalRequired, 95);
+  assert.equal(result.effectiveTotalCash, 100);
+  assert.equal(result.mergedAllSentOrders[0].cashPaidAmount, 100);
+  assert.equal(result.mergedAllSentOrders[1].cashPaidAmount, 0);
+});
+
+test('filterOrdersAfterClearEpoch keeps orders strictly after clear epoch and wipes older ones', () => {
+  const clearTime = Date.parse('2026-12-01T10:00:00.000Z');
+  const older = createMockOrder({ id: 'old', createdAt: '2026-12-01T09:59:59.000Z' });
+  const exact = createMockOrder({ id: 'exact', createdAt: '2026-12-01T10:00:00.000Z' });
+  const newer = createMockOrder({ id: 'new', createdAt: '2026-12-01T10:00:01.000Z' });
+
+  const kept = filterOrdersAfterClearEpoch([older, exact, newer], clearTime);
+  assert.deepEqual(
+    kept.map((o) => o.id),
+    ['new']
+  );
+});
+
+test('strict owner-only exemptions: ONLY yamenelrays1@gmail.com gets 0 delivery and unlimited profile edits', async () => {
+  const { isOwnerAccountEmail, evaluateProfileEditCooldown } = await import(
+    './emailOtpService.ts'
+  );
+
+  // 1. Profile edit cooldown exemption strictly for yamenelrays1@gmail.com
+  assert.equal(isOwnerAccountEmail('yamenelrays1@gmail.com'), true);
+  assert.equal(isOwnerAccountEmail('YAMENELRAYS1@GMAIL.COM'), true);
+  assert.equal(isOwnerAccountEmail('yamenelrays2@gmail.com'), false);
+  assert.equal(isOwnerAccountEmail('other.student@gmail.com'), false);
+  assert.equal(isOwnerAccountEmail(''), false);
+
+  const now = 1_700_000_000_000;
+  // Owner can edit 1 second after last edit
+  assert.equal(evaluateProfileEditCooldown(now - 1000, now, 'yamenelrays1@gmail.com').canEdit, true);
+  // Any other email is strictly blocked for 7 days
+  assert.equal(evaluateProfileEditCooldown(now - 1000, now, 'other.student@gmail.com').canEdit, false);
+  assert.equal(evaluateProfileEditCooldown(now - 1000, now, 'yamenelrays2@gmail.com').canEdit, false);
+
+  // 2. Delivery fee exemption strictly for orders stamped isDeliveryExempt=true (never by display name)
+  const ownerOrder = createMockOrder({
+    id: 'owner_1',
+    roommateName: 'يامن الريس',
+    roomNumber: 'غرفة 404',
+    unitPrice: 50,
+    quantity: 1,
+    cashPaidAmount: 50,
+    isPaid: true,
+    isDeliveryExempt: true,
+  });
+  // Another student trying to spoof the name "يامن الريس" from a different email has isDeliveryExempt=false
+  const spoofedNameStudent = createMockOrder({
+    id: 'spoof_1',
+    roommateName: 'يامن الريس',
+    roomNumber: 'غرفة 405',
+    unitPrice: 50,
+    quantity: 1,
+    cashPaidAmount: 55,
+    isPaid: true,
+    isDeliveryExempt: false,
+  });
+  const regularStudent = createMockOrder({
+    id: 'reg_1',
+    roommateName: 'أحمد سامي',
+    roomNumber: 'غرفة 406',
+    unitPrice: 30,
+    quantity: 1,
+    cashPaidAmount: 35,
+    isPaid: true,
+    isDeliveryExempt: false,
+  });
+
+  const summaries = calculateRoommateSummaries(
+    [ownerOrder, spoofedNameStudent, regularStudent],
+    5
+  );
+  const ownerSummary = summaries.find((s) => s.roomNumber === 'غرفة 404')!;
+  const spoofSummary = summaries.find((s) => s.roomNumber === 'غرفة 405')!;
+  const regularSummary = summaries.find((s) => s.roomNumber === 'غرفة 406')!;
+
+  assert.equal(ownerSummary.deliveryShare, 0);
+  assert.equal(ownerSummary.totalRequired, 50);
+
+  // Spoofed name without isDeliveryExempt MUST still pay 5 ج.م delivery!
+  assert.equal(spoofSummary.deliveryShare, 5);
+  assert.equal(spoofSummary.totalRequired, 55);
+
+  // Regular student MUST pay 5 ج.م delivery!
+  assert.equal(regularSummary.deliveryShare, 5);
+  assert.equal(regularSummary.totalRequired, 35);
+
+  const fin = calculateSessionFinancials([ownerOrder, spoofedNameStudent, regularStudent], 5);
+  assert.equal(fin.totalDeliveryExpected, 10); // 0 + 5 + 5
+  assert.equal(fin.totalDeliveryCollected, 10);
+});

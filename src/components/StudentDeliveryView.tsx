@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { type RoommateFinancialSummary } from '../types/orders';
+import { compareOrderItemsBySectionAndPrice } from '../utils/orderAggregator';
 
 interface StudentDeliveryViewProps {
   roommateSummaries: RoommateFinancialSummary[];
@@ -169,7 +170,9 @@ export const StudentDeliveryView: React.FC<StudentDeliveryViewProps> = ({
                 });
               }
             }
-            const groupedItems = Array.from(groupedItemsMap.values());
+            const groupedItems = Array.from(groupedItemsMap.values()).sort(
+              compareOrderItemsBySectionAndPrice
+            );
 
             return (
               <div
@@ -193,9 +196,9 @@ export const StudentDeliveryView: React.FC<StudentDeliveryViewProps> = ({
                     </span>
                   </div>
 
-                  {/* Student's Items List */}
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                    <span className="font-bold text-slate-600 ml-1">حاجاته:</span>
+                  {/* Student's Items List (تحت بعض بالترتيب: السندوتشات ثم الصوصات) */}
+                  <div className="flex flex-col items-start gap-1.5 text-xs">
+                    <span className="font-bold text-slate-600">حاجاته:</span>
                     {groupedItems.map((item) => (
                       <span
                         key={item.key}

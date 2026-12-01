@@ -29,6 +29,7 @@ const LOCK_FILE = path.join(DATA_DIR, 'lock.json');
 const SESSION_STATUS_FILE = path.join(DATA_DIR, 'session-status.json');
 const DELIVERY_FILE = path.join(DATA_DIR, 'delivery.json');
 const SYRIAN_MENU_FILE = path.join(DATA_DIR, 'syrian-menu.json');
+const CLEAR_EPOCH_FILE = path.join(DATA_DIR, 'clear-epoch.json');
 const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');
 const SUBSCRIPTIONS_FILE = path.join(DATA_DIR, 'push-subscriptions.json');
 
@@ -78,7 +79,7 @@ function savePersistedLockState(locked: boolean): void {
   }
 }
 
-function loadPersistedDeliveryState(): { enabled: boolean; fee: number } {
+function loadPersistedDeliveryState(): { enabled: boolean; fee: number; updatedAt: number } {
   try {
     if (fs.existsSync(DELIVERY_FILE)) {
       const raw = fs.readFileSync(DELIVERY_FILE, 'utf8');
@@ -86,20 +87,21 @@ function loadPersistedDeliveryState(): { enabled: boolean; fee: number } {
       return {
         enabled: Boolean(parsed?.enabled),
         fee: Math.max(0, Math.round((Number(parsed?.fee) || 5) * 100) / 100),
+        updatedAt: Number.isFinite(Number(parsed?.updatedAt)) ? Number(parsed.updatedAt) : 0,
       };
     }
   } catch {
     // ignore
   }
-  return { enabled: false, fee: 5 };
+  return { enabled: false, fee: 5, updatedAt: 0 };
 }
 
-function savePersistedDeliveryState(enabled: boolean, fee: number): void {
+function savePersistedDeliveryState(enabled: boolean, fee: number, updatedAt: number): void {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(
       DELIVERY_FILE,
-      JSON.stringify({ enabled, fee }, null, 2),
+      JSON.stringify({ enabled, fee, updatedAt }, null, 2),
       'utf8'
     );
   } catch {
@@ -107,25 +109,28 @@ function savePersistedDeliveryState(enabled: boolean, fee: number): void {
   }
 }
 
-function loadPersistedSyrianMenuState(): boolean {
+function loadPersistedSyrianMenuState(): { enabled: boolean; updatedAt: number } {
   try {
     if (fs.existsSync(SYRIAN_MENU_FILE)) {
       const raw = fs.readFileSync(SYRIAN_MENU_FILE, 'utf8');
       const parsed = JSON.parse(raw);
-      return Boolean(parsed?.enabled);
+      return {
+        enabled: Boolean(parsed?.enabled),
+        updatedAt: Number.isFinite(Number(parsed?.updatedAt)) ? Number(parsed.updatedAt) : 0,
+      };
     }
   } catch {
     // ignore
   }
-  return false;
+  return { enabled: false, updatedAt: 0 };
 }
 
-function savePersistedSyrianMenuState(enabled: boolean): void {
+function savePersistedSyrianMenuState(enabled: boolean, updatedAt: number): void {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(
       SYRIAN_MENU_FILE,
-      JSON.stringify({ enabled: Boolean(enabled) }, null, 2),
+      JSON.stringify({ enabled: Boolean(enabled), updatedAt }, null, 2),
       'utf8'
     );
   } catch {
@@ -161,13 +166,44 @@ function savePersistedSessionStatus(status: SessionStatus): void {
   }
 }
 
+function loadPersistedClearEpoch(): number {
+  try {
+    if (fs.existsSync(CLEAR_EPOCH_FILE)) {
+      const raw = fs.readFileSync(CLEAR_EPOCH_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      const ts = Number(parsed?.clearedAtMs);
+      if (Number.isFinite(ts) && ts > 0) return ts;
+    }
+  } catch {
+    // ignore
+  }
+  return 0;
+}
+
+function savePersistedClearEpoch(clearedAtMs: number): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(
+      CLEAR_EPOCH_FILE,
+      JSON.stringify({ clearedAtMs }, null, 2),
+      'utf8'
+    );
+  } catch {
+    // ignore
+  }
+}
+
 let serverOrders: RoommateOrderItem[] = loadPersistedOrders();
 let sessionStatus: SessionStatus = loadPersistedSessionStatus();
 let isOrdersLocked: boolean = sessionStatus !== 'open' ? true : loadPersistedLockState();
 const initialDelivery = loadPersistedDeliveryState();
 let isDeliveryEnabled: boolean = initialDelivery.enabled;
 let deliveryFee: number = initialDelivery.fee;
-let isSyrianMenuEnabled: boolean = loadPersistedSyrianMenuState();
+let deliveryUpdatedAt: number = initialDelivery.updatedAt;
+const initialSyrianMenu = loadPersistedSyrianMenuState();
+let isSyrianMenuEnabled: boolean = initialSyrianMenu.enabled;
+let syrianMenuUpdatedAt: number = initialSyrianMenu.updatedAt;
+let lastClearedAtMs: number = loadPersistedClearEpoch();
 const sseClients = new Set<express.Response>();
 
 function loadOrGenerateVapidKeys(): { publicKey: string; privateKey: string } {
@@ -302,6 +338,7 @@ async function broadcastWebPushLockNotification(
 function broadcastOrdersUpdate(
   eventType:
     | 'orders:updated'
+    | 'orders:cleared'
     | 'lock:changed'
     | 'session_status:changed'
     | 'delivery:changed'
@@ -313,7 +350,10 @@ function broadcastOrdersUpdate(
     isOrdersLocked,
     isDeliveryEnabled,
     deliveryFee,
+    deliveryUpdatedAt,
     isSyrianMenuEnabled,
+    syrianMenuUpdatedAt,
+    lastClearedAtMs,
     timestamp: Date.now(),
   })}\n\n`;
   for (const client of sseClients) {
@@ -343,7 +383,10 @@ async function startServer() {
         isOrdersLocked,
         isDeliveryEnabled,
         deliveryFee,
+        deliveryUpdatedAt,
         isSyrianMenuEnabled,
+        syrianMenuUpdatedAt,
+        lastClearedAtMs,
       })}\n\n`
     );
     sseClients.add(res);
@@ -372,7 +415,10 @@ async function startServer() {
         isOrdersLocked,
         isDeliveryEnabled,
         deliveryFee,
+        deliveryUpdatedAt,
         isSyrianMenuEnabled,
+        syrianMenuUpdatedAt,
+        lastClearedAtMs,
       });
       return;
     }
@@ -385,7 +431,10 @@ async function startServer() {
         isOrdersLocked,
         isDeliveryEnabled,
         deliveryFee,
+        deliveryUpdatedAt,
         isSyrianMenuEnabled,
+        syrianMenuUpdatedAt,
+        lastClearedAtMs,
       });
       return;
     }
@@ -400,7 +449,10 @@ async function startServer() {
       isOrdersLocked,
       isDeliveryEnabled,
       deliveryFee,
+      deliveryUpdatedAt,
       isSyrianMenuEnabled,
+      syrianMenuUpdatedAt,
+      lastClearedAtMs,
     });
   });
 
@@ -444,8 +496,17 @@ async function startServer() {
       }
 
       const s = validation.sanitized;
+      const orderId = sanitizeTextInput(
+        String(body.id || `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
+        80
+      );
+      const existing = serverOrders.find((o) => o.id === orderId);
+      const createdAtIso =
+        typeof body.createdAt === 'string' && Number.isFinite(Date.parse(body.createdAt))
+          ? body.createdAt
+          : existing?.createdAt || new Date().toISOString();
       const newOrder: RoommateOrderItem = {
-        id: sanitizeTextInput(String(body.id || `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`), 80),
+        id: orderId,
         deviceId,
         sessionId: 'sakan_shared_session',
         sessionOwnerId: 'demo_owner_1',
@@ -460,10 +521,13 @@ async function startServer() {
         unitPrice: s.unitPrice,
         paymentMethod: s.paymentMethod,
         cashPaidAmount: s.cashPaidAmount,
-        isPaid: false,
-        isPurchased: false,
+        isPaid: existing?.isPaid ?? false,
+        isChangeReturned: existing?.isChangeReturned,
+        isPurchased: existing?.isPurchased ?? false,
+        isDelivered: existing?.isDelivered,
+        isDeliveryExempt: Boolean(body.isDeliveryExempt || existing?.isDeliveryExempt),
         notes: s.notes,
-        createdAt: new Date().toISOString(),
+        createdAt: createdAtIso,
         updatedAt: new Date().toISOString(),
       };
 
@@ -529,13 +593,44 @@ async function startServer() {
           ? 'cash'
           : target.paymentMethod;
 
+    const updatedItemName =
+      isSupervisor && typeof req.body?.itemName === 'string' && req.body.itemName.trim()
+        ? sanitizeTextInput(req.body.itemName.trim(), 100)
+        : target.itemName;
+    const updatedNormalizedKey =
+      isSupervisor && typeof req.body?.normalizedItemKey === 'string' && req.body.normalizedItemKey.trim()
+        ? sanitizeTextInput(req.body.normalizedItemKey.trim(), 100)
+        : target.normalizedItemKey;
+    const rawUnitPrice = Number(req.body?.unitPrice);
+    const updatedUnitPrice =
+      isSupervisor && req.body?.unitPrice !== undefined && Number.isFinite(rawUnitPrice) && rawUnitPrice > 0
+        ? Math.min(10000, Math.round(rawUnitPrice * 100) / 100)
+        : target.unitPrice;
+    const updatedRoommateName =
+      isSupervisor && roommateName.length >= 2 ? roommateName : target.roommateName;
+    const updatedRoomNumber =
+      isSupervisor && roomNumber.length >= 2 ? roomNumber : target.roomNumber;
+    const updatedIsPaid =
+      isSupervisor && typeof req.body?.isPaid === 'boolean' ? req.body.isPaid : target.isPaid;
+    const updatedIsChangeReturned =
+      isSupervisor && typeof req.body?.isChangeReturned === 'boolean'
+        ? req.body.isChangeReturned
+        : target.isChangeReturned;
+
     serverOrders = serverOrders.map((o) =>
       o.id === id
         ? {
             ...o,
+            roommateName: updatedRoommateName,
+            roomNumber: updatedRoomNumber,
+            itemName: updatedItemName,
+            normalizedItemKey: updatedNormalizedKey,
             quantity: newQuantity,
+            unitPrice: updatedUnitPrice,
             paymentMethod: updatedPaymentMethod,
             cashPaidAmount: updatedCashPaid,
+            isPaid: updatedIsPaid,
+            isChangeReturned: updatedIsChangeReturned,
             updatedAt: new Date().toISOString(),
           }
         : o
@@ -578,7 +673,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // POST /api/orders/settle-roommate -> Master marks student's change due as خالص
+  // POST /api/orders/settle-roommate -> Master marks money received OR updates/returns student change independently
   app.post('/api/orders/settle-roommate', (req, res) => {
     const passcode = String(req.body?.passcode || req.headers['x-master-passcode'] || '').trim();
     if (passcode !== MASTER_PASSCODE) {
@@ -586,14 +681,44 @@ async function startServer() {
       return;
     }
     const orderIds: string[] = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
+    const action = String(req.body?.action || 'return_change').trim();
+    const rawTotalRequired = Number(req.body?.totalRequired);
+    const rawChangeAmount = Number(req.body?.changeAmount);
+    const cleanChange =
+      Number.isFinite(rawChangeAmount) && rawChangeAmount > 0
+        ? Math.min(50000, Math.round(rawChangeAmount * 100) / 100)
+        : 0;
+    const nowIso = new Date().toISOString();
+    let assignedFirst = false;
+
     serverOrders = serverOrders.map((o) => {
       if (!orderIds.includes(o.id)) return o;
+      if (action === 'mark_paid') {
+        return {
+          ...o,
+          isPaid: true,
+          updatedAt: nowIso,
+        };
+      }
       const itemSubtotal = Math.round(o.quantity * o.unitPrice * 100) / 100;
+      const baseRequired =
+        Number.isFinite(rawTotalRequired) && rawTotalRequired >= 0
+          ? Math.round(rawTotalRequired * 100) / 100
+          : itemSubtotal;
+      const isFirst = !assignedFirst;
+      assignedFirst = true;
+      const nextCash =
+        o.paymentMethod === 'cash'
+          ? isFirst
+            ? Math.round((baseRequired + (action === 'set_change' ? cleanChange : 0)) * 100) / 100
+            : 0
+          : 0;
       return {
         ...o,
-        cashPaidAmount: o.paymentMethod === 'cash' ? itemSubtotal : 0,
+        cashPaidAmount: nextCash,
         isPaid: true,
-        updatedAt: new Date().toISOString(),
+        isChangeReturned: action !== 'set_change' || cleanChange === 0,
+        updatedAt: nowIso,
       };
     });
     savePersistedOrders(serverOrders);
@@ -988,9 +1113,10 @@ async function startServer() {
         deliveryFee = Math.min(5000, Math.round(parsedFee * 100) / 100);
       }
     }
-    savePersistedDeliveryState(isDeliveryEnabled, deliveryFee);
+    deliveryUpdatedAt = Math.max(Date.now(), Number(req.body?.updatedAtMs) || 0);
+    savePersistedDeliveryState(isDeliveryEnabled, deliveryFee, deliveryUpdatedAt);
     broadcastOrdersUpdate('delivery:changed');
-    res.json({ ok: true, isDeliveryEnabled, deliveryFee });
+    res.json({ ok: true, isDeliveryEnabled, deliveryFee, deliveryUpdatedAt });
   });
 
   // POST /api/orders/syrian-menu -> Supervisor enables/disables Syrian Sandwiches menu for students
@@ -1003,9 +1129,10 @@ async function startServer() {
     if (typeof req.body?.enabled === 'boolean') {
       isSyrianMenuEnabled = req.body.enabled;
     }
-    savePersistedSyrianMenuState(isSyrianMenuEnabled);
+    syrianMenuUpdatedAt = Math.max(Date.now(), Number(req.body?.updatedAtMs) || 0);
+    savePersistedSyrianMenuState(isSyrianMenuEnabled, syrianMenuUpdatedAt);
     broadcastOrdersUpdate('syrian_menu:changed');
-    res.json({ ok: true, isSyrianMenuEnabled });
+    res.json({ ok: true, isSyrianMenuEnabled, syrianMenuUpdatedAt });
   });
 
   // POST /api/orders/clear -> Master clears all orders for a new round
@@ -1018,11 +1145,13 @@ async function startServer() {
     serverOrders = [];
     sessionStatus = 'open';
     isOrdersLocked = false;
+    lastClearedAtMs = Math.max(Date.now(), Number(req.body?.clearedAtMs) || 0);
     savePersistedOrders(serverOrders);
     savePersistedSessionStatus('open');
     savePersistedLockState(false);
-    broadcastOrdersUpdate('session_status:changed');
-    res.json({ ok: true, sessionStatus: 'open', isOrdersLocked: false });
+    savePersistedClearEpoch(lastClearedAtMs);
+    broadcastOrdersUpdate('orders:cleared');
+    res.json({ ok: true, sessionStatus: 'open', isOrdersLocked: false, lastClearedAtMs });
   });
 
   // GET /api/download-apk and /stem-arish-orders.apk -> Direct download of the signed Android APK
@@ -1064,7 +1193,7 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1092,8 +1221,10 @@ async function startServer() {
     });
   }
 
-  const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT);
+  const PORT = isProd ? Number(process.env.PORT) || 3000 : 3000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server listening on http://localhost:${PORT}`);
+  });
 }
 
 startServer();

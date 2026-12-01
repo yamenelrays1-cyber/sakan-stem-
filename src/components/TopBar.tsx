@@ -12,6 +12,9 @@ interface TopBarProps {
   onOpenEntryScreen?: () => void;
   showLogoutButton?: boolean;
   onLogout?: () => void;
+  showProfileSettingsButton?: boolean;
+  studentDisplayName?: string;
+  onOpenProfileSettings?: () => void;
   theme?: ThemeMode;
   onToggleTheme?: () => void;
 }
@@ -22,6 +25,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenEntryScreen,
   showLogoutButton = false,
   onLogout,
+  showProfileSettingsButton = false,
+  studentDisplayName,
+  onOpenProfileSettings,
   theme = 'dark',
   onToggleTheme,
 }) => {
@@ -50,8 +56,41 @@ export const TopBar: React.FC<TopBarProps> = ({
           طلبات السكن
         </a>
 
-        {/* Zone 2: Theme Toggle (Crescent Moon / Sun) + Top Log Out Button */}
-        <div className="flex items-center gap-2 sm:gap-3">
+        {/* Zone 2: Student Profile Gear Icon + Theme Toggle + Log Out */}
+        <div className="flex items-center gap-2 sm:gap-2.5">
+          {showProfileSettingsButton && onOpenProfileSettings && (
+            <button
+              id="student-profile-settings-btn"
+              type="button"
+              onClick={onOpenProfileSettings}
+              aria-label="إعدادات الحساب — عرض وتعديل الاسم والغرفة"
+              title="عرض وتعديل الاسم والغرفة"
+              className={`min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-xl border inline-flex items-center gap-1.5 text-xs font-bold transition-all cursor-pointer shrink-0 ${
+                isDark
+                  ? 'bg-[#161a26] border-amber-400/35 text-amber-300 hover:bg-slate-800'
+                  : 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+              }`}
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                className="shrink-0"
+              >
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
+              <span className="max-w-[95px] sm:max-w-[140px] truncate">
+                {studentDisplayName ? studentDisplayName : 'بياناتي'}
+              </span>
+            </button>
+          )}
           {/* Dark / White Theme Toggle Button with Crescent Moon (هلال) & Sun/Day (نهار) Icons */}
           {onToggleTheme && (
             <button
