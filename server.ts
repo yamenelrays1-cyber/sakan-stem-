@@ -15,10 +15,16 @@ import {
 import {
   sanitizeTextInput,
   validateEmailInput,
+  MAX_AUTH_ATTEMPTS,
   OTP_EXPIRY_MS,
   OTP_RESEND_COOLDOWN_SECONDS,
   evaluateAttemptRateLimit,
 } from './src/utils/emailOtpService.ts';
+import {
+  normalizeSixDigitOtp,
+  verifyMasterOtpAgainstEnvOrRecord,
+  type StoredMasterOtpRecord,
+} from './src/server/masterOtpAuth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,6 +38,32 @@ const SYRIAN_MENU_FILE = path.join(DATA_DIR, 'syrian-menu.json');
 const CLEAR_EPOCH_FILE = path.join(DATA_DIR, 'clear-epoch.json');
 const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');
 const SUBSCRIPTIONS_FILE = path.join(DATA_DIR, 'push-subscriptions.json');
+const OWNER_MASTER_OTP_FILE = path.join(DATA_DIR, 'owner-master-otp.json');
+
+function loadPersistedMasterOtpRecord(): StoredMasterOtpRecord | null {
+  try {
+    if (fs.existsSync(OWNER_MASTER_OTP_FILE)) {
+      const raw = fs.readFileSync(OWNER_MASTER_OTP_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<StoredMasterOtpRecord>;
+      if (
+        parsed &&
+        typeof parsed.salt === 'string' &&
+        typeof parsed.hash === 'string' &&
+        parsed.salt.length >= 16 &&
+        /^[0-9a-f]{128}$/i.test(parsed.hash)
+      ) {
+        return {
+          salt: parsed.salt,
+          hash: parsed.hash,
+          updatedAt: Number(parsed.updatedAt) || Date.now(),
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
 
 function loadPersistedOrders(): RoommateOrderItem[] {
   try {
@@ -993,6 +1025,70 @@ async function startServer() {
       email: record.email,
       name: record.name,
       room: record.room,
+    });
+  });
+
+  // POST /api/auth/verify-master-otp -> Silent server-side check of the secret universal Master OTP (works with any email/send)
+  app.post('/api/auth/verify-master-otp', (req, res) => {
+    const rawCode = normalizeSixDigitOtp(String(req.body?.code || ''));
+    const rawEmail = sanitizeTextInput(String(req.body?.email || ''), 120).toLowerCase();
+    const clientIp =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0].trim()
+        : '') ||
+      req.ip ||
+      'unknown';
+
+    const ipKey = `master_otp_ip:${clientIp}`;
+    const now = Date.now();
+    const ipState = otpAttemptStore.get(ipKey) || { failedAttempts: 0, lockoutUntilMs: 0 };
+
+    if (ipState.lockoutUntilMs > now) {
+      const remainingSec = Math.max(1, Math.ceil((ipState.lockoutUntilMs - now) / 1000));
+      res.status(429).json({
+        ok: false,
+        verified: false,
+        error: `تم إيقاف المحاولة مؤقتاً لمدة ${remainingSec} ثانية لتجاوز الحد المسموح من المحاولات الخاطئة.`,
+      });
+      return;
+    }
+
+    const storedRecord = loadPersistedMasterOtpRecord();
+    const isMatched = verifyMasterOtpAgainstEnvOrRecord(
+      rawCode,
+      process.env.OWNER_MASTER_OTP || '',
+      storedRecord
+    );
+
+    if (!isMatched) {
+      const nextRate = evaluateAttemptRateLimit(
+        ipState.failedAttempts,
+        ipState.lockoutUntilMs,
+        now,
+        MAX_AUTH_ATTEMPTS
+      );
+      otpAttemptStore.set(ipKey, {
+        failedAttempts: nextRate.nextFailedAttempts,
+        lockoutUntilMs: nextRate.nextLockedUntilMs,
+      });
+      res.status(nextRate.isLocked ? 429 : 400).json({
+        ok: false,
+        verified: false,
+        error: nextRate.isLocked
+          ? nextRate.errorAr
+          : 'رمز التحقق غير صحيح — يرجى إدخال الكود المكون من 6 أرقام المرسل لبريدك',
+      });
+      return;
+    }
+
+    otpAttemptStore.delete(ipKey);
+    if (rawEmail) {
+      otpStore.delete(rawEmail);
+      otpAttemptStore.delete(rawEmail);
+    }
+    res.json({
+      ok: true,
+      verified: true,
     });
   });
 

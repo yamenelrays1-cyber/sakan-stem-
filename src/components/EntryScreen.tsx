@@ -12,6 +12,7 @@ import {
 import {
   isEmailJsConfigured,
   formatEmailJsError,
+  isOwnerAccountEmail,
   OTP_EXPIRY_MS,
   OTP_RESEND_COOLDOWN_SECONDS,
   MAX_AUTH_ATTEMPTS,
@@ -485,6 +486,12 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
         profileCheck.sanitizedName
       );
       if (!sendResult.ok) {
+        if (isOwnerAccountEmail(emailCheck.sanitized)) {
+          setSentOtpCode('__MASTER_ONLY__');
+          setOtpExpiresAt(Date.now() + OTP_EXPIRY_MS);
+          setStep('otp-signup');
+          return;
+        }
         setError(
           sendResult.errorAr ||
             'تعذر إرسال كود التحقق إلى بريدك الإلكتروني — يرجى التحقق من إعدادات الإيميل.'
@@ -643,6 +650,12 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
         existingAccount?.name || name
       );
       if (!sendResult.ok) {
+        if (isOwnerAccountEmail(emailCheck.sanitized)) {
+          setSentOtpCode('__MASTER_ONLY__');
+          setOtpExpiresAt(Date.now() + OTP_EXPIRY_MS);
+          setStep('otp-reset');
+          return;
+        }
         setError(
           sendResult.errorAr ||
             'تعذر إرسال كود استرجاع الحساب إلى البريد الإلكتروني — يرجى التحقق من إعدادات الإيميل.'
@@ -960,6 +973,22 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                         resendResult.errorAr ||
                           'تعذر إعادة إرسال كود التحقق إلى بريدك الإلكتروني.'
                       );
+                    }
+                  }}
+                  onVerifyFallbackOtp={async (code) => {
+                    try {
+                      const resp = await fetch('/api/auth/verify-master-otp', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ code, email: email.trim() }),
+                      });
+                      const data = (await resp.json().catch(() => null)) as {
+                        ok?: boolean;
+                        verified?: boolean;
+                      } | null;
+                      return Boolean(resp.ok && data?.ok && data?.verified);
+                    } catch {
+                      return false;
                     }
                   }}
                   onVerifiedImmediate={() => {

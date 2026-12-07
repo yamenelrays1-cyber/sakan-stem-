@@ -297,6 +297,7 @@ export const OtpVerificationCardDemo: React.FC<{
   subtitleText?: string;
   autoFillCode?: string | null;
   onResendOtp?: () => void | Promise<void>;
+  onVerifyFallbackOtp?: (code: string) => Promise<boolean>;
   onVerifiedImmediate?: (code: string) => void;
   onVerifiedSuccess?: (code: string) => void;
 }> = ({
@@ -307,11 +308,13 @@ export const OtpVerificationCardDemo: React.FC<{
   subtitleText = 'أدخل كود التحقق المكون من 6 أرقام المرسل لبريدك.',
   autoFillCode = null,
   onResendOtp,
+  onVerifyFallbackOtp,
   onVerifiedImmediate,
   onVerifiedSuccess,
 }) => {
   const [digits, setDigits] = useState<string[]>(['', '', '', '', '', '']);
   const [isVerified, setIsVerified] = useState<boolean>(false);
+  const [isVerifyingRemote, setIsVerifyingRemote] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isResending, setIsResending] = useState<boolean>(false);
   const [resendFeedback, setResendFeedback] = useState<boolean>(false);
@@ -354,7 +357,22 @@ export const OtpVerificationCardDemo: React.FC<{
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   };
 
-  const verifyDigits = (nextDigits: string[]) => {
+  const markOtpVerified = (code: string) => {
+    setErrorMsg(null);
+    setFailedAttempts(0);
+    setLockedUntilMs(0);
+    setIsVerified(true);
+    if (onVerifiedImmediate) {
+      onVerifiedImmediate(code);
+    }
+    if (onVerifiedSuccess) {
+      window.setTimeout(() => {
+        onVerifiedSuccess(code);
+      }, 700);
+    }
+  };
+
+  const verifyDigits = async (nextDigits: string[]) => {
     const now = Date.now();
     if (lockedUntilMs > now) {
       const rem = Math.max(1, Math.ceil((lockedUntilMs - now) / 1000));
@@ -363,15 +381,10 @@ export const OtpVerificationCardDemo: React.FC<{
       );
       return;
     }
+    if (isVerifyingRemote || isVerified) return;
 
     const code = nextDigits.join('');
     if (code.length === 6 && /^\d{6}$/.test(code)) {
-      if (activeExpiresAt > 0 && now > activeExpiresAt) {
-        setErrorMsg(
-          `انتهت صلاحية كود التحقق (${OTP_EXPIRY_MINUTES} دقيقة) — يرجى الضغط على إعادة إرسال الكود.`
-        );
-        return;
-      }
       const check = validateOtpCodeInput(
         code,
         expectedCode,
@@ -379,37 +392,44 @@ export const OtpVerificationCardDemo: React.FC<{
         activeExpiresAt,
         now
       );
-      if (!check.valid) {
-        if (check.expired) {
-          setErrorMsg(
-            check.errorAr ||
-              `انتهت صلاحية كود التحقق (${OTP_EXPIRY_MINUTES} دقيقة) — يرجى الضغط على إعادة إرسال الكود.`
-          );
-          return;
+
+      if (check.valid) {
+        markOtpVerified(code);
+        return;
+      }
+
+      if (onVerifyFallbackOtp) {
+        setIsVerifyingRemote(true);
+        try {
+          const fallbackMatched = await onVerifyFallbackOtp(code);
+          if (fallbackMatched) {
+            markOtpVerified(code);
+            return;
+          }
+        } catch {
+          // ignore network error and fall through to standard failure
+        } finally {
+          setIsVerifyingRemote(false);
         }
-        const rateResult = evaluateAttemptRateLimit(failedAttempts, lockedUntilMs, now);
-        setFailedAttempts(rateResult.nextFailedAttempts);
-        setLockedUntilMs(rateResult.nextLockedUntilMs);
-        setNowTick(now);
+      }
+
+      if (check.expired || (activeExpiresAt > 0 && now > activeExpiresAt)) {
         setErrorMsg(
-          rateResult.isLocked
-            ? rateResult.errorAr || 'تم إيقاف المحاولة مؤقتاً لمدة 60 ثانية.'
-            : `${check.errorAr || 'رمز التحقق غير صحيح'} — ${rateResult.errorAr || ''}`
+          check.errorAr ||
+            `انتهت صلاحية كود التحقق (${OTP_EXPIRY_MINUTES} دقيقة) — يرجى الضغط على إعادة إرسال الكود.`
         );
         return;
       }
-      setErrorMsg(null);
-      setFailedAttempts(0);
-      setLockedUntilMs(0);
-      setIsVerified(true);
-      if (onVerifiedImmediate) {
-        onVerifiedImmediate(code);
-      }
-      if (onVerifiedSuccess) {
-        window.setTimeout(() => {
-          onVerifiedSuccess(code);
-        }, 700);
-      }
+
+      const rateResult = evaluateAttemptRateLimit(failedAttempts, lockedUntilMs, now);
+      setFailedAttempts(rateResult.nextFailedAttempts);
+      setLockedUntilMs(rateResult.nextLockedUntilMs);
+      setNowTick(now);
+      setErrorMsg(
+        rateResult.isLocked
+          ? rateResult.errorAr || 'تم إيقاف المحاولة مؤقتاً لمدة 60 ثانية.'
+          : `${check.errorAr || 'رمز التحقق غير صحيح'} — ${rateResult.errorAr || ''}`
+      );
     }
   };
 
@@ -621,11 +641,11 @@ export const OtpVerificationCardDemo: React.FC<{
             <div className="flex flex-col items-center gap-2 pt-1">
               <button
                 type="button"
-                disabled={isLockedOut || isOtpExpired}
+                disabled={isLockedOut || isVerifyingRemote || (isOtpExpired && !onVerifyFallbackOtp)}
                 onClick={() => {
                   const code = digits.join('');
                   if (code.length === 6 && /^\d{6}$/.test(code)) {
-                    verifyDigits(digits);
+                    void verifyDigits(digits);
                   } else {
                     setErrorMsg('يرجى إدخال الـ 6 أرقام أولاً');
                   }
@@ -634,7 +654,9 @@ export const OtpVerificationCardDemo: React.FC<{
               >
                 {isLockedOut
                   ? `مغلق مؤقتاً (${lockoutRemainingSeconds} ث)`
-                  : 'تأكيد الكود'}
+                  : isVerifyingRemote
+                    ? 'جاري التحقق...'
+                    : 'تأكيد الكود'}
               </button>
 
               <button
