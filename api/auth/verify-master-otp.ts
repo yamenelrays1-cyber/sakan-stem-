@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 interface ServerlessRequest {
   method?: string;
   headers?: Record<string, string | string[] | undefined>;
-  body?: Record<string, unknown> | string;
+  body?: Record<string, unknown> | string | Buffer;
 }
 
 interface ServerlessResponse {
@@ -14,6 +14,14 @@ interface ServerlessResponse {
 }
 
 const attemptMap = new Map<string, { failedAttempts: number; lockoutUntilMs: number }>();
+
+function normalizeSixDigits(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+}
 
 function timingSafeSixDigitEqual(candidate: string, target: string): boolean {
   const bufA = Buffer.from(candidate, 'utf8');
@@ -36,16 +44,24 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
   }
 
   try {
-    const rawBody =
-      typeof req.body === 'string'
-        ? (JSON.parse(req.body) as Record<string, unknown>)
-        : req.body || {};
+    let rawBody: Record<string, unknown> = {};
+    if (typeof req.body === 'string') {
+      rawBody = (JSON.parse(req.body || '{}') as Record<string, unknown>) || {};
+    } else if (Buffer.isBuffer(req.body)) {
+      rawBody = (JSON.parse(req.body.toString('utf8') || '{}') as Record<string, unknown>) || {};
+    } else if (req.body && typeof req.body === 'object') {
+      rawBody = req.body;
+    }
 
-    const rawCode = String(rawBody.code || '').trim();
-    const forwardedFor = req.headers?.['x-forwarded-for'];
+    const rawCode = normalizeSixDigits(rawBody.code);
+    const forwardedHeader =
+      req.headers?.['x-vercel-forwarded-for'] ||
+      req.headers?.['x-forwarded-for'] ||
+      req.headers?.['x-real-ip'];
     const clientIp =
-      (Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor)?.split(',')[0]?.trim() ||
-      'unknown';
+      (Array.isArray(forwardedHeader) ? forwardedHeader[0] : forwardedHeader)
+        ?.split(',')[0]
+        ?.trim() || 'unknown';
 
     const now = Date.now();
     const state = attemptMap.get(clientIp) || { failedAttempts: 0, lockoutUntilMs: 0 };
@@ -59,14 +75,17 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       return;
     }
 
-    const envMasterOtp = String(process.env.OWNER_MASTER_OTP || '').trim();
+    const envMasterOtp = normalizeSixDigits(
+      process.env.OWNER_MASTER_OTP || process.env.MASTER_OTP || ''
+    );
     const isMatched =
       /^\d{6}$/.test(rawCode) &&
       /^\d{6}$/.test(envMasterOtp) &&
       timingSafeSixDigitEqual(rawCode, envMasterOtp);
 
     if (!isMatched) {
-      const nextFailed = (state.lockoutUntilMs > 0 && state.lockoutUntilMs <= now ? 0 : state.failedAttempts) + 1;
+      const nextFailed =
+        (state.lockoutUntilMs > 0 && state.lockoutUntilMs <= now ? 0 : state.failedAttempts) + 1;
       const lockedUntilMs = nextFailed >= 10 ? now + 60_000 : 0;
       attemptMap.set(clientIp, { failedAttempts: nextFailed, lockoutUntilMs: lockedUntilMs });
       res.status(lockedUntilMs > 0 ? 429 : 400).json({
