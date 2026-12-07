@@ -425,6 +425,10 @@ export const OtpVerificationCardDemo: React.FC<{
       setFailedAttempts(rateResult.nextFailedAttempts);
       setLockedUntilMs(rateResult.nextLockedUntilMs);
       setNowTick(now);
+      setDigits(['', '', '', '', '', '']);
+      if (!rateResult.isLocked) {
+        window.setTimeout(() => inputRefs.current[0]?.focus(), 20);
+      }
       setErrorMsg(
         rateResult.isLocked
           ? rateResult.errorAr || 'تم إيقاف المحاولة مؤقتاً لمدة 60 ثانية.'
@@ -444,6 +448,7 @@ export const OtpVerificationCardDemo: React.FC<{
 
   const handleChange = (index: number, rawVal: string) => {
     if (isLockedOut) return;
+    const wasPreviouslyFull = digits.every((d) => /^\d$/.test(d));
     const clean = toEnglishDigits(rawVal).replace(/\D/g, '').slice(-1);
     const next = [...digits];
     next[index] = clean;
@@ -453,7 +458,9 @@ export const OtpVerificationCardDemo: React.FC<{
     if (clean && index < 5) {
       inputRefs.current[index + 1]?.focus();
     }
-    verifyDigits(next);
+    if (!wasPreviouslyFull && next.every((d) => /^\d$/.test(d))) {
+      void verifyDigits(next);
+    }
   };
 
   const handleKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {

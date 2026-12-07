@@ -6,22 +6,32 @@
     <script>
       (function () {
         try {
-          if (localStorage.getItem('sakan_pwa_cache_v35') !== '1') {
-            localStorage.clear();
-            sessionStorage.clear();
-            localStorage.setItem('sakan_pwa_cache_v35', '1');
+          if (localStorage.getItem('sakan_pwa_cache_v36') !== '1') {
+            localStorage.setItem('sakan_pwa_cache_v36', '1');
+            var hadStaleCacheOrSw = false;
             if ('caches' in window) {
               caches.keys().then(function (keys) {
+                if (keys && keys.length > 0) hadStaleCacheOrSw = true;
                 return Promise.all(keys.map(function (k) { return caches.delete(k); }));
               }).then(function () {
-                window.location.reload();
-              });
+                if (hadStaleCacheOrSw) window.location.reload();
+              }).catch(function () {});
             }
           }
         } catch (e) {}
         if ('serviceWorker' in navigator) {
+          if (typeof navigator.serviceWorker.getRegistrations === 'function') {
+            navigator.serviceWorker.getRegistrations().then(function (regs) {
+              regs.forEach(function (reg) {
+                var scriptUrl = (reg.active && reg.active.scriptURL) || (reg.waiting && reg.waiting.scriptURL) || '';
+                if (scriptUrl && scriptUrl.indexOf('push-sw.js') === -1) {
+                  reg.unregister().catch(function () {});
+                }
+              });
+            }).catch(function () {});
+          }
           navigator.serviceWorker
-            .register('/push-sw.js?v=35', { scope: '/', updateViaCache: 'none' })
+            .register('/push-sw.js?v=36', { scope: '/', updateViaCache: 'none' })
             .then(function (reg) {
               reg.update().catch(function () {});
             })

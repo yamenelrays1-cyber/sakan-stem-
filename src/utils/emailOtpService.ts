@@ -620,12 +620,7 @@ export function validateOtpCodeInput(
     };
   }
 
-  if (
-    enforceExpectedMatch &&
-    cleanExpected &&
-    /^\d{6}$/.test(cleanExpected) &&
-    clean !== cleanExpected
-  ) {
+  if (enforceExpectedMatch && cleanExpected && clean !== cleanExpected) {
     return {
       valid: false,
       errorAr: 'رمز التحقق غير صحيح — يرجى إدخال الكود المكون من 6 أرقام المرسل لبريدك',

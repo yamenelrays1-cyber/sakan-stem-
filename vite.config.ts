@@ -56,6 +56,7 @@ export default defineConfig(({ mode }) => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        injectRegister: false,
         includeAssets: ['icon.svg', 'sakan-icon-192.png', 'sakan-icon-512.png'],
         manifest: false, // Uses /public/manifest.webmanifest
         workbox: {

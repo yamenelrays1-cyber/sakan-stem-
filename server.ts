@@ -261,9 +261,11 @@ function loadOrGenerateVapidKeys(): { publicKey: string; privateKey: string } {
 }
 
 const vapidKeys = loadOrGenerateVapidKeys();
+const vapidSubject =
+  (process.env.VAPID_SUBJECT || '').trim() || 'mailto:yamenelrays1@gmail.com';
 try {
   webpush.setVapidDetails(
-    'https://localhost',
+    vapidSubject,
     vapidKeys.publicKey,
     vapidKeys.privateKey
   );
@@ -1032,10 +1034,10 @@ async function startServer() {
   app.post('/api/auth/verify-master-otp', (req, res) => {
     const rawCode = normalizeSixDigitOtp(String(req.body?.code || ''));
     const rawEmail = sanitizeTextInput(String(req.body?.email || ''), 120).toLowerCase();
+    const forwardedFor = req.headers['x-forwarded-for'];
+    const forwardedIp = Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor;
     const clientIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0].trim()
-        : '') ||
+      (typeof forwardedIp === 'string' ? forwardedIp.split(',')[0].trim() : '') ||
       req.ip ||
       'unknown';
 
@@ -1065,7 +1067,7 @@ async function startServer() {
         ipState.failedAttempts,
         ipState.lockoutUntilMs,
         now,
-        MAX_AUTH_ATTEMPTS
+        10
       );
       otpAttemptStore.set(ipKey, {
         failedAttempts: nextRate.nextFailedAttempts,

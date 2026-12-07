@@ -67,7 +67,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
 
     if (!isMatched) {
       const nextFailed = (state.lockoutUntilMs > 0 && state.lockoutUntilMs <= now ? 0 : state.failedAttempts) + 1;
-      const lockedUntilMs = nextFailed >= 3 ? now + 60_000 : 0;
+      const lockedUntilMs = nextFailed >= 10 ? now + 60_000 : 0;
       attemptMap.set(clientIp, { failedAttempts: nextFailed, lockoutUntilMs: lockedUntilMs });
       res.status(lockedUntilMs > 0 ? 429 : 400).json({
         ok: false,

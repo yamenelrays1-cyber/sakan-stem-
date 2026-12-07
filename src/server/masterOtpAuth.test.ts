@@ -6,6 +6,7 @@ import {
   hashMasterOtp,
   verifyMasterOtpAgainstEnvOrRecord,
 } from './masterOtpAuth.ts';
+import { validateOtpCodeInput } from '../utils/emailOtpService.ts';
 
 test('normalizeSixDigitOtp & isValidSixDigitOtp accept English/Arabic 6-digit codes and reject invalid formats', () => {
   assert.equal(normalizeSixDigitOtp('  ١٢٣٤٥٦  '), '123456');
@@ -56,4 +57,9 @@ test('verifyMasterOtpAgainstEnvOrRecord checks OWNER_MASTER_OTP env alongside st
   assert.equal(verifyMasterOtpAgainstEnvOrRecord('741852', '963258', storedRecord), true);
   assert.equal(verifyMasterOtpAgainstEnvOrRecord('111111', '963258', storedRecord), false);
   assert.equal(verifyMasterOtpAgainstEnvOrRecord('123456', 'invalid', null), false);
+});
+
+test('validateOtpCodeInput never auto-passes arbitrary 6-digit codes when expectedCode is __MASTER_ONLY__', () => {
+  const result = validateOtpCodeInput('123456', '__MASTER_ONLY__', true, Date.now() + 60_000, Date.now());
+  assert.equal(result.valid, false);
 });
