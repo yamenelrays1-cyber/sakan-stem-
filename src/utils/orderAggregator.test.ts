@@ -169,25 +169,19 @@ test('validateOrderItemInput requires a room number (rejects empty or non-numeri
   assert.equal(validTypedRoom.sanitized?.cashPaidAmount, 50);
 });
 
-test('verifyMasterPasscode accepts only 0902', async () => {
-  const { verifyMasterPasscode } = await import('./orderAggregator.ts');
-  assert.equal(verifyMasterPasscode('0902'), true);
-  assert.equal(verifyMasterPasscode(' 0902 '), true);
-  assert.equal(verifyMasterPasscode('0000'), false);
-  assert.equal(verifyMasterPasscode(''), false);
-});
-
-test('MQTT topic helpers format sakan_app/{roomCode}/orders/{orderId} and wildcard correctly', async () => {
-  const { getOrderTopic, getOrdersWildcardTopic, DEFAULT_ROOM_CODE } = await import('../lib/mqttSync.ts');
-  assert.equal(DEFAULT_ROOM_CODE, 'sakan-orders-2026-clean-v10');
-  assert.equal(
-    getOrderTopic('sakan-orders-2026-clean-v10', 'ord_123'),
-    'sakan_app/sakan-orders-2026-clean-v10/orders/ord_123'
-  );
-  assert.equal(
-    getOrdersWildcardTopic('sakan-orders-2026-clean-v10'),
-    'sakan_app/sakan-orders-2026-clean-v10/orders/+'
-  );
+test('validateOrderItemInput accepts Arabic order items and rejects malformed empty item names', () => {
+  const emptyItem = validateOrderItemInput({
+    roommateName: 'ياسين أحمد',
+    roomNumber: '404',
+    itemName: '   ',
+    category: 'snacks',
+    quantity: 1,
+    unitPrice: 15,
+    paymentMethod: 'cash',
+    cashPaidAmount: 15,
+    notes: '',
+  });
+  assert.equal(emptyItem.valid, false);
 });
 
 test('triggerSupervisorLockNotification creates distinct Arabic payloads for المشرف lock and unlock', async () => {
@@ -1066,4 +1060,271 @@ test('strict owner-only exemptions: ONLY yamenelrays1@gmail.com gets 0 delivery 
   const fin = calculateSessionFinancials([ownerOrder, spoofedNameStudent, regularStudent], 5);
   assert.equal(fin.totalDeliveryExpected, 10); // 0 + 5 + 5
   assert.equal(fin.totalDeliveryCollected, 10);
+});
+
+test('supervisorAuth enforces first-run setup (>=6 chars), scrypt hashing, HMAC Bearer tokens, and 5-attempt lockout', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const {
+    getSupervisorConfigStatus,
+    setupInitialSupervisorPasscode,
+    verifySupervisorPasscodeLogin,
+    verifySupervisorSessionToken,
+  } = await import('../server/supervisorAuth.ts');
+
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sakan-auth-test-'));
+  t.after(() => {
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
+
+  // 1. Fresh state is unconfigured and rejects login with 412 needsSetup=true
+  assert.deepEqual(getSupervisorConfigStatus({ runtimeDir, envPasscode: '' }), {
+    configured: false,
+    source: 'none',
+  });
+  const unconfiguredLogin = verifySupervisorPasscodeLogin('123456', '10.0.0.1', {
+    runtimeDir,
+    envPasscode: '',
+    envSecret: 'test_session_secret_32_characters_ok',
+  });
+  assert.equal(unconfiguredLogin.ok, false);
+  assert.equal(unconfiguredLogin.status, 412);
+  assert.equal(unconfiguredLogin.needsSetup, true);
+
+  // 2. Reject short passcode (<6 chars) on setup
+  const shortSetup = setupInitialSupervisorPasscode('0902', {
+    runtimeDir,
+    envPasscode: '',
+    envSecret: 'test_session_secret_32_characters_ok',
+  });
+  assert.equal(shortSetup.ok, false);
+  assert.equal(shortSetup.status, 400);
+
+  // 3. Valid setup stores hashed credential and issues HMAC token (handles Arabic numerals too)
+  const validSetup = setupInitialSupervisorPasscode('١٢٣٤٥٦', {
+    runtimeDir,
+    envPasscode: '',
+    envSecret: 'test_session_secret_32_characters_ok',
+  });
+  assert.equal(validSetup.ok, true);
+  assert.equal(validSetup.status, 201);
+  assert.ok(validSetup.token);
+
+  const tokenCheck = verifySupervisorSessionToken(validSetup.token, {
+    runtimeDir,
+    envSecret: 'test_session_secret_32_characters_ok',
+  });
+  assert.equal(tokenCheck.valid, true);
+  assert.equal(tokenCheck.payload?.role, 'supervisor');
+
+  // Tampered token MUST fail verification
+  const tamperedToken = `${validSetup.token}tamper`;
+  assert.equal(
+    verifySupervisorSessionToken(tamperedToken, {
+      runtimeDir,
+      envSecret: 'test_session_secret_32_characters_ok',
+    }).valid,
+    false
+  );
+
+  // 4. Duplicate setup is blocked with 409
+  const duplicateSetup = setupInitialSupervisorPasscode('AnotherPass99', {
+    runtimeDir,
+    envPasscode: '',
+    envSecret: 'test_session_secret_32_characters_ok',
+  });
+  assert.equal(duplicateSetup.ok, false);
+  assert.equal(duplicateSetup.status, 409);
+
+  // 5. Wrong passcode fails with 401 until 5th failure triggers 429 lockout
+  const now = 1_750_000_000_000;
+  for (let i = 1; i <= 4; i++) {
+    const attempt = verifySupervisorPasscodeLogin('wrong-pass', '192.168.1.50', {
+      runtimeDir,
+      envPasscode: '',
+      envSecret: 'test_session_secret_32_characters_ok',
+      nowMs: now,
+    });
+    assert.equal(attempt.ok, false);
+    assert.equal(attempt.status, 401);
+  }
+  const fifthAttempt = verifySupervisorPasscodeLogin('wrong-pass', '192.168.1.50', {
+    runtimeDir,
+    envPasscode: '',
+    envSecret: 'test_session_secret_32_characters_ok',
+    nowMs: now,
+  });
+  assert.equal(fifthAttempt.ok, false);
+  assert.equal(fifthAttempt.status, 429);
+
+  // Clean IP can still log in with valid normalized passcode
+  const cleanLogin = verifySupervisorPasscodeLogin('123456', '192.168.1.51', {
+    runtimeDir,
+    envPasscode: '',
+    envSecret: 'test_session_secret_32_characters_ok',
+    nowMs: now,
+  });
+  assert.equal(cleanLogin.ok, true);
+  assert.equal(cleanLogin.status, 200);
+  assert.ok(cleanLogin.token);
+
+  // 6. Configured envPasscode strictly overrides any stored setup record (single secret password only)
+  const oldSetupLoginRejected = verifySupervisorPasscodeLogin('123456', '192.168.1.52', {
+    runtimeDir,
+    envPasscode: 'EnvSecretPass99',
+    envSecret: 'test_session_secret_32_characters_ok',
+    nowMs: now,
+  });
+  assert.equal(oldSetupLoginRejected.ok, false);
+  assert.equal(oldSetupLoginRejected.status, 401);
+
+  const envSecretLoginOk = verifySupervisorPasscodeLogin('EnvSecretPass99', '192.168.1.52', {
+    runtimeDir,
+    envPasscode: 'EnvSecretPass99',
+    envSecret: 'test_session_secret_32_characters_ok',
+    nowMs: now,
+  });
+  assert.equal(envSecretLoginOk.ok, true);
+  assert.equal(envSecretLoginOk.status, 200);
+  assert.ok(envSecretLoginOk.token);
+});
+
+test('ordersHandler enforces supervisor Bearer auth for master views/actions and strict device ownership for student edits', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { setupInitialSupervisorPasscode } = await import('../server/supervisorAuth.ts');
+  const {
+    handleGetOrdersRequest,
+    handleCreateOrderRequest,
+    handlePatchOrderRequest,
+    handleDeleteOrderRequest,
+    handleOrderActionRequest,
+  } = await import('../server/ordersHandler.ts');
+
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sakan-orders-test-'));
+  t.after(() => {
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
+
+  const envSecret = 'orders_test_secret_at_least_32_chars_long';
+  const setup = setupInitialSupervisorPasscode('DormMaster#2026', {
+    runtimeDir,
+    envPasscode: '',
+    envSecret,
+  });
+  assert.equal(setup.ok, true);
+  const supervisorAuthHeaders = { authorization: `Bearer ${setup.token}` };
+  const opts = { runtimeDir, envPasscode: '', envSecret };
+
+  // Two distinct students submit orders
+  const createA = handleCreateOrderRequest({
+    body: {
+      id: 'ord_a1',
+      deviceId: 'dev_student_a',
+      roommateName: 'أحمد سامي',
+      roomNumber: '404',
+      itemName: 'شيبسي عائلي',
+      quantity: 2,
+      unitPrice: 15,
+      paymentMethod: 'cash',
+      cashPaidAmount: 30,
+    },
+    options: opts,
+  });
+  assert.equal(createA.status, 201);
+
+  const createB = handleCreateOrderRequest({
+    body: {
+      id: 'ord_b1',
+      deviceId: 'dev_student_b',
+      roommateName: 'كريم حسن',
+      roomNumber: '408',
+      itemName: 'بيبسي كانز',
+      quantity: 1,
+      unitPrice: 15,
+      paymentMethod: 'cash',
+      cashPaidAmount: 15,
+    },
+    options: opts,
+  });
+  assert.equal(createB.status, 201);
+
+  // Student GET strictly isolates own device and omits allSessionItems
+  const studentGet = handleGetOrdersRequest({
+    query: { mode: 'student', deviceId: 'dev_student_a' },
+    options: opts,
+  });
+  assert.equal(studentGet.status, 200);
+  const studentOrders = studentGet.body.orders as RoommateOrderItem[];
+  assert.equal(studentOrders.length, 1);
+  assert.equal(studentOrders[0].id, 'ord_a1');
+  assert.equal('allSessionItems' in studentGet.body, false);
+
+  // Unauthenticated Master GET returns 401
+  const unauthMasterGet = handleGetOrdersRequest({
+    query: { mode: 'master' },
+    headers: {},
+    options: opts,
+  });
+  assert.equal(unauthMasterGet.status, 401);
+
+  // Authenticated Master GET returns both students' orders
+  const authMasterGet = handleGetOrdersRequest({
+    query: { mode: 'master' },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(authMasterGet.status, 200);
+  assert.equal((authMasterGet.body.orders as RoommateOrderItem[]).length, 2);
+
+  // Cross-student PATCH and DELETE are blocked with 403
+  const intruderPatch = handlePatchOrderRequest({
+    id: 'ord_a1',
+    body: { deviceId: 'dev_student_b', roommateName: 'كريم حسن', roomNumber: 'غرفة 408', quantity: 5 },
+    options: opts,
+  });
+  assert.equal(intruderPatch.status, 403);
+
+  const intruderDelete = handleDeleteOrderRequest({
+    id: 'ord_a1',
+    query: { deviceId: 'dev_student_b', roommateName: 'كريم حسن', roomNumber: 'غرفة 408' },
+    options: opts,
+  });
+  assert.equal(intruderDelete.status, 403);
+
+  // Unauthenticated supervisor actions return 401
+  const unauthLock = handleOrderActionRequest({
+    action: 'session-status',
+    body: { status: 'sent' },
+    headers: {},
+    options: opts,
+  });
+  assert.equal(unauthLock.status, 401);
+
+  // Authenticated supervisor sets session status to 'sent', locking student edits
+  const authLock = handleOrderActionRequest({
+    action: 'session-status',
+    body: { status: 'sent' },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(authLock.status, 200);
+
+  const lockedStudentPatch = handlePatchOrderRequest({
+    id: 'ord_a1',
+    body: { deviceId: 'dev_student_a', roommateName: 'أحمد سامي', roomNumber: 'غرفة 404', quantity: 3 },
+    options: opts,
+  });
+  assert.equal(lockedStudentPatch.status, 403);
+
+  // Supervisor can still clear orders cleanly
+  const authClear = handleOrderActionRequest({
+    action: 'clear',
+    body: { clearedAtMs: Date.now() },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(authClear.status, 200);
 });

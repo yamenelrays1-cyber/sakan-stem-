@@ -671,12 +671,6 @@ export function canUserModifyOrder(
   return true;
 }
 
-export const MASTER_PASSCODE = '0902';
-
-export function verifyMasterPasscode(input: string): boolean {
-  return toEnglishDigits(input || '').trim() === MASTER_PASSCODE;
-}
-
 export type MasterPaymentFilter = 'all' | 'unpaid' | 'paid' | 'cash' | 'vodafone_cash';
 export type MasterDeliveryFilter = 'all' | 'undelivered' | 'delivered';
 export type MasterPurchaseFilter = 'all' | 'unpurchased' | 'purchased';
@@ -851,7 +845,6 @@ export function validateHouseJoinCode(
     'SAKAN2026',
     'SAKAN',
     'STEM',
-    '0902',
   ]);
 
   if (!allowedCodes.has(normalized)) {
@@ -1010,7 +1003,7 @@ export const SUPERVISOR_LOCAL_TOGGLE_GUARD_MS = 8000;
 /**
  * Pure last-write-wins + local-write guard for Supervisor toggle switches
  * (Delivery enabled/fee, Syrian Sandwiches menu) so stale cold-server, SSE,
- * Firestore, or MQTT echoes can never flip a toggle back off after clicking.
+ * or remote sync echoes can never flip a toggle back off after clicking.
  */
 export function shouldApplyRemoteToggleUpdate(params: {
   incomingUpdatedAtMs: number;

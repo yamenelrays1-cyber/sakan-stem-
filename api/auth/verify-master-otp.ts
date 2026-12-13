@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { applySecurityHeaders } from '../../src/server/securityHeaders.ts';
 
 interface ServerlessRequest {
   method?: string;
@@ -31,6 +32,7 @@ function timingSafeSixDigitEqual(candidate: string, target: string): boolean {
 }
 
 export default async function handler(req: ServerlessRequest, res: ServerlessResponse) {
+  applySecurityHeaders((n, v) => res.setHeader(n, v));
   res.setHeader('Cache-Control', 'no-store');
 
   if (req.method === 'OPTIONS') {

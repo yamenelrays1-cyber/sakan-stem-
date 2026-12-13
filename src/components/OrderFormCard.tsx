@@ -4,6 +4,7 @@ import {
   type DormRoom,
   type OrderCategory,
   type PaymentMethod,
+  type RoommateOrderItem,
   type SyrianMenuOption,
 } from '../types/orders';
 import { validateOrderItemInput, findSyrianMenuItem } from '../utils/orderAggregator';
@@ -28,8 +29,10 @@ interface OrderFormCardProps {
   savedStudentRoom?: DormRoom | '';
   savedStudentEmail?: string;
   ordersCount?: number;
+  studentOrders?: RoommateOrderItem[];
   deleteSignal?: number;
   onEditStudentProfile?: () => void;
+  onDecrementSyrianItem?: (itemName: string) => Promise<void> | void;
   onAddOrder: (orderData: {
     roommateName: string;
     roomNumber: string;
@@ -44,26 +47,6 @@ interface OrderFormCardProps {
   }) => Promise<void> | void;
 }
 
-const SIZED_SYRIAN_GROUPS = [
-  {
-    title: 'بطاطس',
-    options: SYRIAN_SANDWICHES_MENU.filter((o) => o.groupTitle === 'بطاطس'),
-  },
-  {
-    title: 'بطاطس موتزريلا',
-    options: SYRIAN_SANDWICHES_MENU.filter((o) => o.groupTitle === 'بطاطس موتزريلا'),
-  },
-  {
-    title: 'بطاطس باكت',
-    options: SYRIAN_SANDWICHES_MENU.filter((o) => o.groupTitle === 'بطاطس باكت'),
-  },
-];
-
-const TOUMIA_OPTIONS = SYRIAN_SANDWICHES_MENU.filter((o) => o.groupTitle === 'تومية');
-const SAUCE_OPTIONS = SYRIAN_SANDWICHES_MENU.filter(
-  (o) => o.id === 'sauce_texas' || o.id === 'sauce_cheddar'
-);
-
 export const OrderFormCard: React.FC<OrderFormCardProps> = ({
   formRef,
   nameInputRef,
@@ -74,7 +57,9 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
   savedStudentName,
   savedStudentRoom,
   ordersCount = 0,
+  studentOrders = [],
   deleteSignal = 0,
+  onDecrementSyrianItem,
   onAddOrder,
 }) => {
   const [roommateName, setRoommateName] = useState<string>(() => {
@@ -185,11 +170,50 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
   const activeDeliveryAmount =
     isDeliveryEnabled && deliveryFee > 0 ? Math.round(deliveryFee * 100) / 100 : 0;
 
-  const handleSelectSyrianOption = (opt: SyrianMenuOption) => {
-    if (isOrdersLocked) return;
+  const handleIncrementSyrianOption = async (opt: SyrianMenuOption) => {
+    setValidationError(null);
+    setSuccessMessage(null);
+
+    if (isOrdersLocked) {
+      setValidationError('الطلبات مقفولة حالياً من المشرف — لا يمكن إضافة طلبات جديدة.');
+      return;
+    }
+
+    const validation = validateOrderItemInput(
+      {
+        roommateName,
+        roomNumber,
+        itemName: opt.itemName,
+        category: 'meals',
+        quantity: 1,
+        unitPrice: opt.unitPrice,
+        paymentMethod: 'cash',
+        cashPaidAmount: opt.unitPrice,
+        notes: '',
+      },
+      { isSyrianMenuEnabled: true }
+    );
+
+    if (!validation.valid || !validation.sanitized) {
+      setValidationError(validation.error || 'يرجى التأكد من كتابة الاسم ورقم الغرفة أولاً.');
+      return;
+    }
+
     setItemName(opt.itemName);
     setUnitPrice(String(opt.unitPrice));
+    await onAddOrder(validation.sanitized);
+  };
+
+  const handleDecrementSyrianOption = async (opt: SyrianMenuOption) => {
     setValidationError(null);
+    setSuccessMessage(null);
+    if (isOrdersLocked) {
+      setValidationError('الطلبات مقفولة حالياً من المشرف — لا يمكن تعديل الطلبات.');
+      return;
+    }
+    if (onDecrementSyrianItem) {
+      await onDecrementSyrianItem(opt.itemName);
+    }
   };
 
   const handleQuantityChange = (newQty: number) => {
@@ -261,7 +285,7 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
         <div className="flex flex-wrap items-center gap-1.5">
           {isSyrianMenuEnabled && (
             <span className="px-2.5 py-1 rounded-xl bg-emerald-600 text-white border border-emerald-500 text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xs">
-              <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+              <span className="w-2 h-2 rounded-full bg-white" />
               <span>🌯 سندوتشات سوري</span>
             </span>
           )}
@@ -274,7 +298,7 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
           >
             <span
               className={`w-2 h-2 rounded-full ${
-                activeDeliveryAmount > 0 ? 'bg-white animate-pulse' : 'bg-slate-400'
+                activeDeliveryAmount > 0 ? 'bg-white' : 'bg-slate-400'
               }`}
             />
             <span>
@@ -354,286 +378,217 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
           </div>
         )}
 
-        {/* Item Selection: Either Syrian Sandwiches Menu ONLY or Free Input */}
+        {/* Item Selection: Either Syrian Sandwiches Menu Stepper List ONLY or Normal Free Input */}
         {isSyrianMenuEnabled ? (
-          <div
-            id="syrian-sandwiches-menu-picker"
-            className="p-4 rounded-2xl bg-amber-50/60 border-2 border-amber-300/80 space-y-4"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-amber-200/80">
+          <div id="syrian-sandwiches-menu-picker" className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
               <div>
                 <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                  🌯 قائمة سندوتشات سوري (اختر الصنف والحجم)
+                  سندوتشات سوري
                 </h2>
-                <p className="text-[11px] font-semibold text-amber-900 mt-0.5">
-                  المشرف فعّل طلبات السندوتشات السوري — اختر من الأصناف المتاحة بالأسفل فقط:
+                <p className="text-xs text-slate-500">
+                  اضغط + لإضافة الصنف لطلباتك أو − لتقليل الكمية مباشرة
                 </p>
               </div>
-              <div className="flex items-center gap-1.5 text-xs font-extrabold">
-                <span className="px-2 py-0.5 rounded-full bg-rose-900 text-amber-300 font-mono">
-                  M = وسط
-                </span>
-                <span className="px-2 py-0.5 rounded-full bg-rose-900 text-amber-300 font-mono">
-                  L = كبير
-                </span>
-              </div>
             </div>
 
-            {/* Section 1: Fries Sandwiches (M / L) */}
-            <div className="space-y-2.5">
-              {SIZED_SYRIAN_GROUPS.map((group) => (
-                <div
-                  key={group.title}
-                  className="p-3 rounded-xl bg-white border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                >
-                  <div className="text-sm font-extrabold text-slate-900">{group.title}</div>
-                  <div className="grid grid-cols-2 gap-2 sm:w-72">
-                    {group.options.map((opt) => {
-                      const isSelected = itemName === opt.itemName;
-                      return (
-                        <button
-                          key={opt.id}
-                          id={`syrian-opt-${opt.id}`}
-                          type="button"
-                          disabled={isOrdersLocked}
-                          onClick={() => handleSelectSyrianOption(opt)}
-                          className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-extrabold flex items-center justify-between gap-1.5 transition-all cursor-pointer ${
-                            isSelected
-                              ? 'bg-slate-900 text-amber-300 border-slate-900 ring-2 ring-amber-400 shadow-xs'
-                              : 'bg-slate-50 hover:bg-amber-100/70 text-slate-900 border-slate-300'
-                          }`}
-                        >
-                          <span className="flex items-center gap-1">
-                            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-rose-900 text-amber-300 font-mono text-[11px] font-black">
-                              {opt.sizeBadge}
-                            </span>
-                            <span>{opt.sizeLabelAr}</span>
-                          </span>
-                          <span className="font-mono tabular-nums font-black">
-                            {opt.unitPrice} ج.م
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <div className="divide-y divide-slate-100">
+              {SYRIAN_SANDWICHES_MENU.map((opt) => {
+                const currentQty = studentOrders
+                  .filter((o) => o.itemName === opt.itemName)
+                  .reduce((sum, o) => sum + o.quantity, 0);
 
-            {/* Section 2: Extras & Sauces (إضافات وصوصات) */}
-            <div className="pt-2 border-t border-amber-200/80 space-y-2.5">
-              <div className="text-xs font-extrabold text-rose-900">
-                إضافات وصوصات:
-              </div>
+                return (
+                  <div
+                    key={opt.id}
+                    id={`syrian-opt-${opt.id}`}
+                    className="py-3.5 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                        {opt.itemName}
+                      </div>
+                      <div className="text-xs font-mono tabular-nums text-slate-500 mt-0.5">
+                        {opt.unitPrice} ج.م
+                      </div>
+                    </div>
 
-              {/* تومية (M / L) */}
-              <div className="p-3 rounded-xl bg-white border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <div className="text-sm font-extrabold text-slate-900">تومية</div>
-                <div className="grid grid-cols-2 gap-2 sm:w-72">
-                  {TOUMIA_OPTIONS.map((opt) => {
-                    const isSelected = itemName === opt.itemName;
-                    return (
+                    <div dir="ltr" className="flex items-center gap-2.5 shrink-0">
                       <button
-                        key={opt.id}
-                        id={`syrian-opt-${opt.id}`}
                         type="button"
-                        disabled={isOrdersLocked}
-                        onClick={() => handleSelectSyrianOption(opt)}
-                        className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-extrabold flex items-center justify-between gap-1.5 transition-all cursor-pointer ${
-                          isSelected
-                            ? 'bg-slate-900 text-amber-300 border-slate-900 ring-2 ring-amber-400 shadow-xs'
-                            : 'bg-slate-50 hover:bg-amber-100/70 text-slate-900 border-slate-300'
+                        aria-label={`تقليل كمية ${opt.itemName}`}
+                        disabled={isOrdersLocked || currentQty <= 0}
+                        onClick={() => handleDecrementSyrianOption(opt)}
+                        className="w-10 h-10 rounded-xl border border-amber-400/45 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-lg font-bold transition-colors cursor-pointer"
+                      >
+                        −
+                      </button>
+
+                      <span
+                        className={`w-7 text-center font-mono tabular-nums text-sm font-extrabold ${
+                          currentQty > 0 ? 'text-amber-700' : 'text-slate-700'
                         }`}
                       >
-                        <span className="flex items-center gap-1">
-                          <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-rose-900 text-amber-300 font-mono text-[11px] font-black">
-                            {opt.sizeBadge}
-                          </span>
-                          <span>{opt.sizeLabelAr}</span>
-                        </span>
-                        <span className="font-mono tabular-nums font-black">
-                          {opt.unitPrice} ج.م
-                        </span>
+                        {currentQty}
+                      </span>
+
+                      <button
+                        type="button"
+                        aria-label={`زيادة كمية ${opt.itemName}`}
+                        disabled={isOrdersLocked}
+                        onClick={() => handleIncrementSyrianOption(opt)}
+                        className="w-10 h-10 rounded-xl border border-amber-400/45 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-lg font-bold transition-colors cursor-pointer"
+                      >
+                        +
                       </button>
-                    );
-                  })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {validationError && (
+              <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800">
+                {validationError}
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* Item Name (Direct Input Only — No Browser Autocomplete History) */}
+            <div>
+              <label
+                htmlFor={`sakan-item-field-${inputNonce}`}
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                الطلب (اسم الصنف) <span className="text-rose-600">*</span>
+              </label>
+              <input
+                id={`sakan-item-field-${inputNonce}`}
+                name={`sakan_item_field_${inputNonce}`}
+                type="text"
+                lang="ar"
+                dir="rtl"
+                required
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                aria-autocomplete="none"
+                data-form-type="other"
+                data-lpignore="true"
+                disabled={isOrdersLocked}
+                placeholder="اسم الصنف"
+                value={itemName}
+                onChange={(e) => {
+                  const rawVal = toEnglishDigits(e.target.value);
+                  if (/[a-zA-Z]/.test(rawVal)) {
+                    const stripped = rawVal.replace(/[a-zA-Z]/g, '');
+                    setItemName(stripped);
+                    setValidationError('يرجى كتابة الطلب باللغة العربية فقط (والأرقام بالإنجليزي).');
+                    return;
+                  }
+                  setItemName(rawVal);
+                  setValidationError(null);
+                }}
+                className="w-full h-11 px-3.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
+              />
+            </div>
+
+            {/* Quantity + Unit Price + Item Subtotal */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+              <div>
+                <label htmlFor="item-quantity-input" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  الكمية
+                </label>
+                <div className="flex items-center h-11 border border-slate-300 rounded-xl overflow-hidden bg-white">
+                  <button
+                    type="button"
+                    aria-label="زيادة الكمية"
+                    disabled={isOrdersLocked}
+                    onClick={() => handleQuantityChange(quantity + 1)}
+                    className="min-w-[44px] h-full flex items-center justify-center text-base font-bold text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-40"
+                  >
+                    +
+                  </button>
+                  <input
+                    id="item-quantity-input"
+                    type="text"
+                    inputMode="numeric"
+                    dir="ltr"
+                    disabled={isOrdersLocked}
+                    value={quantity}
+                    onChange={(e) => {
+                      const eng = toEnglishDigits(e.target.value).replace(/[^0-9]/g, '');
+                      handleQuantityChange(Number(eng) || 1);
+                    }}
+                    className="w-full h-full text-center font-mono tabular-nums text-sm font-bold text-slate-900 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    aria-label="تقليل الكمية"
+                    disabled={isOrdersLocked}
+                    onClick={() => handleQuantityChange(quantity - 1)}
+                    className="min-w-[44px] h-full flex items-center justify-center text-base font-bold text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-40"
+                  >
+                    −
+                  </button>
                 </div>
               </div>
 
-              {/* صوص تكساس & صوص شيدر */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {SAUCE_OPTIONS.map((opt) => {
-                  const isSelected = itemName === opt.itemName;
-                  return (
-                    <button
-                      key={opt.id}
-                      id={`syrian-opt-${opt.id}`}
-                      type="button"
-                      disabled={isOrdersLocked}
-                      onClick={() => handleSelectSyrianOption(opt)}
-                      className={`min-h-[44px] px-4 py-2.5 rounded-xl border text-sm font-extrabold flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                        isSelected
-                          ? 'bg-slate-900 text-amber-300 border-slate-900 ring-2 ring-amber-400 shadow-xs'
-                          : 'bg-white hover:bg-amber-100/70 text-slate-900 border-amber-200'
-                      }`}
-                    >
-                      <span>{opt.itemName}</span>
-                      <span className="font-mono tabular-nums font-black">
-                        {opt.unitPrice} ج.م
-                      </span>
-                    </button>
-                  );
-                })}
+              <div>
+                <label htmlFor="unit-price-input" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  السعر للواحدة (ج.م)
+                </label>
+                <input
+                  id="unit-price-input"
+                  type="text"
+                  inputMode="decimal"
+                  dir="ltr"
+                  disabled={isOrdersLocked}
+                  placeholder="15"
+                  value={unitPrice}
+                  onChange={(e) => handleUnitPriceChange(e.target.value)}
+                  className="w-full h-11 px-3.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-slate-100 disabled:text-slate-600"
+                />
+              </div>
+
+              <div className="h-11 px-3.5 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-600">سعر الصنف:</span>
+                <span className="text-base font-bold font-mono tabular-nums text-slate-900">
+                  {lineTotal} ج.م
+                </span>
               </div>
             </div>
 
-            {/* Active Choice Indicator */}
-            <div className="p-2.5 rounded-xl bg-slate-900 text-white flex items-center justify-between text-xs font-bold">
-              <span>الصنف المختار حالياً:</span>
-              <span className="text-amber-300 font-extrabold">
-                {itemName} — {numericUnitPrice} ج.م للواحدة
-              </span>
-            </div>
-          </div>
-        ) : (
-          /* Item Name (Direct Input Only — No Browser Autocomplete History) */
-          <div>
-            <label
-              htmlFor={`sakan-item-field-${inputNonce}`}
-              className="block text-xs font-semibold text-slate-700 mb-1.5"
-            >
-              الطلب (اسم الصنف) <span className="text-rose-600">*</span>
-            </label>
-            <input
-              id={`sakan-item-field-${inputNonce}`}
-              name={`sakan_item_field_${inputNonce}`}
-              type="text"
-              lang="ar"
-              dir="rtl"
-              required
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
-              aria-autocomplete="none"
-              data-form-type="other"
-              data-lpignore="true"
-              disabled={isOrdersLocked}
-              placeholder="اسم الصنف"
-              value={itemName}
-              onChange={(e) => {
-                const rawVal = toEnglishDigits(e.target.value);
-                if (/[a-zA-Z]/.test(rawVal)) {
-                  const stripped = rawVal.replace(/[a-zA-Z]/g, '');
-                  setItemName(stripped);
-                  setValidationError('يرجى كتابة الطلب باللغة العربية فقط (والأرقام بالإنجليزي).');
-                  return;
-                }
-                setItemName(rawVal);
-                setValidationError(null);
-              }}
-              className="w-full h-11 px-3.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
-            />
-          </div>
-        )}
-
-        {/* Quantity + Unit Price + Item Subtotal */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
-          <div>
-            <label htmlFor="item-quantity-input" className="block text-xs font-semibold text-slate-700 mb-1.5">
-              الكمية
-            </label>
-            <div className="flex items-center h-11 border border-slate-300 rounded-xl overflow-hidden bg-white">
-              <button
-                type="button"
-                aria-label="زيادة الكمية"
-                disabled={isOrdersLocked}
-                onClick={() => handleQuantityChange(quantity + 1)}
-                className="min-w-[44px] h-full flex items-center justify-center text-base font-bold text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-40"
-              >
-                +
-              </button>
-              <input
-                id="item-quantity-input"
-                type="text"
-                inputMode="numeric"
-                dir="ltr"
-                disabled={isOrdersLocked}
-                value={quantity}
-                onChange={(e) => {
-                  const eng = toEnglishDigits(e.target.value).replace(/[^0-9]/g, '');
-                  handleQuantityChange(Number(eng) || 1);
-                }}
-                className="w-full h-full text-center font-mono tabular-nums text-sm font-bold text-slate-900 focus:outline-none"
-              />
-              <button
-                type="button"
-                aria-label="تقليل الكمية"
-                disabled={isOrdersLocked}
-                onClick={() => handleQuantityChange(quantity - 1)}
-                className="min-w-[44px] h-full flex items-center justify-center text-base font-bold text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-40"
-              >
-                −
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="unit-price-input" className="block text-xs font-semibold text-slate-700 mb-1.5">
-              السعر للواحدة (ج.م)
-            </label>
-            <input
-              id="unit-price-input"
-              type="text"
-              inputMode="decimal"
-              dir="ltr"
-              readOnly={isSyrianMenuEnabled}
-              disabled={isOrdersLocked || isSyrianMenuEnabled}
-              placeholder="15"
-              value={unitPrice}
-              onChange={(e) => handleUnitPriceChange(e.target.value)}
-              className="w-full h-11 px-3.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900 disabled:bg-slate-100 disabled:text-slate-600"
-            />
-          </div>
-
-          <div className="h-11 px-3.5 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-600">سعر الصنف:</span>
-            <span className="text-base font-bold font-mono tabular-nums text-slate-900">
-              {lineTotal} ج.م
-            </span>
-          </div>
-        </div>
-
-        {validationError && (
-          <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800">
-            {validationError}
-          </div>
-        )}
-
-        {successMessage && (
-          <div role="status" className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
-            {successMessage}
-          </div>
-        )}
-
-        <div className="pt-1 flex justify-center">
-          <button
-            id="order-form-submit-btn"
-            type="submit"
-            disabled={isOrdersLocked}
-            className="w-full h-12 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-2 transition-all shadow-md disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
-          >
-            {isOrdersLocked ? (
-              <span>الطلبات مقفولة حالياً من المشرف</span>
-            ) : isSyrianMenuEnabled && itemName ? (
-              <span>
-                إضافة ({quantity} × {itemName}) لطلباتك ({lineTotal} ج.م)
-              </span>
-            ) : (
-              <span>إضافة لطلباتك ({lineTotal} ج.م)</span>
+            {validationError && (
+              <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800">
+                {validationError}
+              </div>
             )}
-          </button>
-        </div>
+
+            {successMessage && (
+              <div role="status" className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
+                {successMessage}
+              </div>
+            )}
+
+            <div className="pt-1 flex justify-center">
+              <button
+                id="order-form-submit-btn"
+                type="submit"
+                disabled={isOrdersLocked}
+                className="w-full h-12 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-2 transition-all shadow-md disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {isOrdersLocked ? (
+                  <span>الطلبات مقفولة حالياً من المشرف</span>
+                ) : (
+                  <span>إضافة لطلباتك ({lineTotal} ج.م)</span>
+                )}
+              </button>
+            </div>
+          </>
+        )}
       </form>
     </div>
   );

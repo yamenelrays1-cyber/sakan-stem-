@@ -5,8 +5,6 @@ export type AppEdition = 'student' | 'master';
 export type ThemeMode = 'dark' | 'light';
 
 interface TopBarProps {
-  edition: AppEdition;
-  onSelectEdition: (edition: AppEdition) => void;
   onOpenInstallModal: () => void;
   isInstalled: boolean;
   onOpenEntryScreen?: () => void;
@@ -20,8 +18,8 @@ interface TopBarProps {
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
-  edition,
-  onSelectEdition,
+  onOpenInstallModal,
+  isInstalled,
   onOpenEntryScreen,
   showLogoutButton = false,
   onLogout,
@@ -43,21 +41,61 @@ export const TopBar: React.FC<TopBarProps> = ({
     >
       <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 sm:gap-4">
         {/* Zone 1: Brand Title */}
-        <a
-          href="#top"
-          onClick={(e) => {
-            e.preventDefault();
-            onOpenEntryScreen?.();
-          }}
-          className={`text-sm sm:text-lg font-extrabold tracking-tight whitespace-nowrap shrink-0 transition-colors ${
-            isDark ? 'text-white' : 'text-slate-900'
-          }`}
-        >
-          طلبات السكن
-        </a>
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <a
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              onOpenEntryScreen?.();
+            }}
+            className={`inline-flex items-center gap-2 text-base sm:text-lg font-extrabold tracking-tight whitespace-nowrap shrink-0 transition-colors ${
+              isDark ? 'text-white' : 'text-slate-900'
+            }`}
+          >
+            <img
+              src="/assets/aistudio/image_ed84b54b.png"
+              alt="أيقونة طلبات السكن"
+              referrerPolicy="no-referrer"
+              className="w-7 h-7 rounded-lg object-cover border border-amber-400/25 shrink-0"
+            />
+            <span>طلبات السكن</span>
+          </a>
+        </div>
 
-        {/* Zone 2: Student Profile Gear Icon + Theme Toggle + Log Out */}
-        <div className="flex items-center gap-2 sm:gap-2.5">
+        {/* Zone 2: Install App + Student Profile + Theme Toggle + Log Out */}
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2.5 max-w-full">
+          {!isInstalled && (
+            <button
+              id="install-pwa-topbar-btn"
+              type="button"
+              onClick={onOpenInstallModal}
+              aria-label="تثبيت التطبيق على الهاتف أو الكمبيوتر"
+              title="تثبيت التطبيق (PWA)"
+              className={`min-h-[36px] sm:min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-xl border inline-flex items-center gap-1.5 text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+                isDark
+                  ? 'bg-[#161a26] border-amber-400/35 text-amber-300 hover:bg-slate-800'
+                  : 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+              }`}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>تثبيت التطبيق</span>
+            </button>
+          )}
+
           {showProfileSettingsButton && onOpenProfileSettings && (
             <button
               id="student-profile-settings-btn"
@@ -65,15 +103,15 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={onOpenProfileSettings}
               aria-label="إعدادات الحساب — عرض وتعديل الاسم والغرفة"
               title="عرض وتعديل الاسم والغرفة"
-              className={`min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-xl border inline-flex items-center gap-1.5 text-xs font-bold transition-all cursor-pointer shrink-0 ${
+              className={`min-h-[36px] sm:min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-xl border inline-flex items-center gap-1.5 text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
                 isDark
                   ? 'bg-[#161a26] border-amber-400/35 text-amber-300 hover:bg-slate-800'
                   : 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
               }`}
             >
               <svg
-                width="16"
-                height="16"
+                width="15"
+                height="15"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -81,16 +119,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 aria-hidden="true"
-                className="shrink-0"
               >
                 <circle cx="12" cy="12" r="3" />
                 <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
               </svg>
-              <span className="max-w-[95px] sm:max-w-[140px] truncate">
+              <span className="max-w-[90px] sm:max-w-[140px] truncate">
                 {studentDisplayName ? studentDisplayName : 'بياناتي'}
               </span>
             </button>
           )}
+
           {/* Dark / White Theme Toggle Button with Crescent Moon (هلال) & Sun/Day (نهار) Icons */}
           {onToggleTheme && (
             <button
@@ -99,7 +137,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={onToggleTheme}
               aria-label={isDark ? 'تفعيل الوضع الفاتح (نهار)' : 'تفعيل الوضع الداكن (هلال)'}
               title={isDark ? 'تغيير للوضع الفاتح (نهار)' : 'تغيير للوضع الداكن (هلال)'}
-              className={`min-h-[38px] px-2.5 py-1 rounded-xl border flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
+              className={`min-h-[36px] sm:min-h-[38px] px-2 sm:px-2.5 py-1 rounded-xl border flex items-center gap-1 sm:gap-1.5 transition-all cursor-pointer ${
                 isDark
                   ? 'bg-[#161a26] border-white/15 text-amber-300 hover:bg-slate-800'
                   : 'bg-slate-100 border-slate-300 text-slate-800 hover:bg-slate-200'
@@ -114,8 +152,8 @@ export const TopBar: React.FC<TopBarProps> = ({
                 }`}
               >
                 <svg
-                  width="15"
-                  height="15"
+                  width="14"
+                  height="14"
                   viewBox="0 0 24 24"
                   fill="currentColor"
                   stroke="currentColor"
@@ -137,8 +175,8 @@ export const TopBar: React.FC<TopBarProps> = ({
                 }`}
               >
                 <svg
-                  width="16"
-                  height="16"
+                  width="15"
+                  height="15"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"

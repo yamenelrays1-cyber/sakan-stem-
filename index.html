@@ -6,8 +6,8 @@
     <script>
       (function () {
         try {
-          if (localStorage.getItem('sakan_pwa_cache_v36') !== '1') {
-            localStorage.setItem('sakan_pwa_cache_v36', '1');
+          if (localStorage.getItem('sakan_pwa_cache_v39') !== '1') {
+            localStorage.setItem('sakan_pwa_cache_v39', '1');
             var hadStaleCacheOrSw = false;
             if ('caches' in window) {
               caches.keys().then(function (keys) {
@@ -31,7 +31,7 @@
             }).catch(function () {});
           }
           navigator.serviceWorker
-            .register('/push-sw.js?v=36', { scope: '/', updateViaCache: 'none' })
+            .register('/push-sw.js?v=39', { scope: '/', updateViaCache: 'none' })
             .then(function (reg) {
               reg.update().catch(function () {});
             })
@@ -44,7 +44,7 @@
           if (protoStr.indexOf('vite-hmr') !== -1 || protoStr.indexOf('vite-ping') !== -1) return true;
           var urlStr = String(url || '');
           if (urlStr.indexOf('__vite') !== -1 || urlStr.indexOf('vite-hmr') !== -1) return true;
-          if (location.hostname && urlStr.indexOf(location.hostname) !== -1 && urlStr.indexOf('emqx') === -1) return true;
+          if (location.hostname && urlStr.indexOf(location.hostname) !== -1) return true;
           return false;
         }
         var MockViteWebSocket = function (url, protocols) {
@@ -102,7 +102,7 @@
     <meta name="description" content="تطبيق مشترك لتجميع طلبات الأكل والسوبرماركت بين زمايل السكن مع حساب المجموع التلقائي للمشرف والباقي بالكاش." />
     <meta property="og:title" content="طلبات السكن" />
     <meta property="og:description" content="تطبيق مشترك لتجميع طلبات الأكل والسوبرماركت بين زمايل السكن مع حساب المجموع التلقائي للمشرف والباقي بالكاش." />
-    <meta property="og:image" content="/app-poster.svg" />
+    <meta property="og:image" content="/assets/aistudio/image_ed84b54b.png" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#000000" />
@@ -110,11 +110,11 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <meta name="apple-mobile-web-app-title" content="طلبات السكن" />
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=4" />
-    <link rel="icon" type="image/png" sizes="512x512" href="/sakan-icon-512.png" />
-    <link rel="icon" type="image/png" sizes="192x192" href="/sakan-icon-192.png" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg?v=4" />
+    <link rel="manifest" href="/manifest.webmanifest?v=5" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=5" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/sakan-icon-512.png?v=5" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/sakan-icon-192.png?v=5" />
+    <link rel="icon" type="image/png" href="/sakan-icon-192.png?v=5" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -124,7 +124,6 @@
   </head>
   <body class="bg-slate-50 text-slate-900 antialiased selection:bg-amber-600 selection:text-white">
     <div id="root"></div>
-    <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

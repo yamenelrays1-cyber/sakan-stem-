@@ -54,7 +54,7 @@ export const MasterAggregatedView: React.FC<MasterAggregatedViewProps> = ({
     <section
       id="master-list"
       aria-label="مجموع الطلبات الكلي"
-      className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6"
+      className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6"
     >
       <div className="pb-3.5 border-b border-slate-100 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -72,7 +72,7 @@ export const MasterAggregatedView: React.FC<MasterAggregatedViewProps> = ({
         </div>
 
         {/* In-box filter always visible at the top of this section */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
@@ -109,7 +109,7 @@ export const MasterAggregatedView: React.FC<MasterAggregatedViewProps> = ({
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
             <select
               aria-label="فلترة حسب الأوضة في مجموع الطلبات الكلي"
               value={selectedRoom}
@@ -129,7 +129,7 @@ export const MasterAggregatedView: React.FC<MasterAggregatedViewProps> = ({
               placeholder="بحث بالصنف..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="h-8 w-40 sm:w-48 px-2.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+              className="h-8 min-w-0 flex-1 sm:flex-none sm:w-48 px-2.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
             />
           </div>
         </div>

@@ -49,7 +49,6 @@ export const googleProvider = new GoogleAuthProvider();
 export const DEFAULT_HOUSE_ID = 'stem_elarish_house_404_410';
 export const DEFAULT_SESSION_ID = 'sakan_orders_2026_clean_v10';
 export const DEFAULT_JOIN_CODE = '404410';
-export const SUPERVISOR_JOIN_CODE = '0902';
 
 export enum OperationType {
   CREATE = 'create',
@@ -102,7 +101,7 @@ export function handleFirestoreError(
   console.warn('Firestore Notice:', JSON.stringify(errInfo));
 }
 
-async function testConnection() {
+export async function testConnection() {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -111,7 +110,6 @@ async function testConnection() {
     }
   }
 }
-void testConnection();
 
 /**
  * Ensures every user has a unique Firebase Authentication identity (UID)
@@ -150,7 +148,7 @@ export async function ensureHouseMembershipInFirestore(params: {
   roomNumber?: string;
   isSupervisor?: boolean;
 }): Promise<void> {
-  const user = auth.currentUser || (await ensureFirebaseAnonymousIdentity());
+  const user = auth.currentUser;
   if (!user) return;
   const houseId = params.houseId || DEFAULT_HOUSE_ID;
   const sessionId = params.sessionId || DEFAULT_SESSION_ID;
@@ -162,7 +160,7 @@ export async function ensureHouseMembershipInFirestore(params: {
   const safePersonName = rawName.length >= 2 ? rawName : 'طالب السكن';
   const rawRoom = (params.roomNumber || 'غرفة 404').trim().slice(0, 30);
   const safeRoomNumber = rawRoom.length >= 1 ? rawRoom : 'غرفة 404';
-  const targetJoinCode = params.isSupervisor ? SUPERVISOR_JOIN_CODE : DEFAULT_JOIN_CODE;
+  const targetJoinCode = DEFAULT_JOIN_CODE;
 
   // 1. Register user in /houses/{houseId}/members/{user.uid} FIRST so isHouseMember(houseId) is immediately true
   try {
@@ -179,10 +177,7 @@ export async function ensureHouseMembershipInFirestore(params: {
       });
     } else {
       const data = existingMember.data();
-      const nextJoinCode =
-        params.isSupervisor || data.joinCode === SUPERVISOR_JOIN_CODE
-          ? SUPERVISOR_JOIN_CODE
-          : DEFAULT_JOIN_CODE;
+      const nextJoinCode = DEFAULT_JOIN_CODE;
       if (
         data.personName !== safePersonName ||
         data.roomNumber !== safeRoomNumber ||

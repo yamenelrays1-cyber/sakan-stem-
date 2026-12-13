@@ -33,10 +33,10 @@ export const SessionStatusStepper: React.FC<SessionStatusStepperProps> = ({
       id="session-status-stepper"
       dir="rtl"
       aria-label="شريط تقدم حالة جلسة الطلب"
-      className="bg-white border-b border-slate-200 px-4 sm:px-8 py-3"
+      className="bg-white border-b border-slate-200 px-4 sm:px-8 py-3.5"
     >
       <div className="max-w-5xl mx-auto space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <span
               className={`px-3 py-1 rounded-xl text-xs font-extrabold border inline-flex items-center gap-1.5 transition-colors ${
@@ -50,10 +50,10 @@ export const SessionStatusStepper: React.FC<SessionStatusStepperProps> = ({
               <span
                 className={`w-2 h-2 rounded-full ${
                   status === 'open'
-                    ? 'bg-white animate-pulse'
+                    ? 'bg-white'
                     : status === 'sent'
                       ? 'bg-slate-950'
-                      : 'bg-white animate-pulse'
+                      : 'bg-white'
                 }`}
               />
               <span>
@@ -62,6 +62,16 @@ export const SessionStatusStepper: React.FC<SessionStatusStepperProps> = ({
                 {status === 'arrived' && 'وصل'}
               </span>
             </span>
+
+            {isSupervisor && !isFirebaseConnected && onConnectFirebase && (
+              <button
+                type="button"
+                onClick={onConnectFirebase}
+                className="min-h-[32px] px-2.5 py-1 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-bold text-slate-700 transition-colors cursor-pointer"
+              >
+                ربط السحابة (اختياري)
+              </button>
+            )}
           </div>
 
           {isSupervisor && (
@@ -70,7 +80,7 @@ export const SessionStatusStepper: React.FC<SessionStatusStepperProps> = ({
                 id="open-order-summary-modal-btn"
                 type="button"
                 onClick={onOpenSummaryModal}
-                className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold transition-colors cursor-pointer inline-flex items-center gap-1.5 shadow-xs"
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold transition-colors cursor-pointer inline-flex items-center gap-1.5 shadow-xs"
               >
                 <span>📋 ملخص الطلب</span>
                 {totalItemsCount > 0 && (
@@ -138,7 +148,7 @@ export const SessionStatusStepper: React.FC<SessionStatusStepperProps> = ({
                     {index + 1}
                   </span>
                   <div className="min-w-0">
-                    <div className="text-xs font-extrabold leading-tight">
+                    <div className="text-[11px] sm:text-xs font-extrabold leading-tight truncate">
                       {getSessionStatusLabelAr(step.key)}
                     </div>
                     <div className="text-[10px] opacity-80 truncate hidden sm:block">

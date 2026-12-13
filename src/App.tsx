@@ -15,7 +15,6 @@ import {
   calculateRoommateSummaries,
   calculateSessionFinancials,
   normalizeArabicItemName,
-  verifyMasterPasscode,
   canUserModifyOrder,
   canModifyOrdersInSession,
   getNextSessionStatus,
@@ -26,7 +25,6 @@ import {
   filterOrdersAfterClearEpoch,
   mergeDraftItemIntoCart,
   prepareOrdersForSupervisorSubmission,
-  MASTER_PASSCODE,
 } from './utils/orderAggregator';
 import {
   sanitizeTextInput,
@@ -36,7 +34,6 @@ import {
   createVerifiedSessionPayload,
   validateStudentProfileInput,
   isReservedPlaceholderName,
-  evaluateAttemptRateLimit,
   isOwnerAccountEmail,
   PROFILE_LAST_EDITED_AT_KEY,
 } from './utils/emailOtpService';
@@ -63,7 +60,6 @@ import {
 } from './components/EntryScreen';
 import { Footer } from './components/Footer';
 import { usePWAInstall } from './hooks/usePWAInstall';
-import { SakanMqttSync, DEFAULT_ROOM_CODE } from './lib/mqttSync';
 import {
   ensureNotificationPermission,
   playSupervisorLockSound,
@@ -73,20 +69,10 @@ import {
   triggerSessionStatusNotification,
   unlockNotificationAudioOnInteraction,
 } from './utils/supervisorNotifications';
-import {
-  auth,
-  onAuthStateChanged,
-  signInWithGoogle,
-  ensureFirebaseAnonymousIdentity,
-  ensureHouseMembershipInFirestore,
-  subscribeToHouseSessionRealtime,
-  saveOrderItemToFirestore,
-  updateOrderItemStudentFieldsInFirestore,
-  updateOrderItemSupervisorFieldsInFirestore,
-  deleteOrderItemFromFirestore,
-  updateSessionStatusInFirestore,
-  updateSessionConfigInFirestore,
-} from './lib/firebase';
+
+const DEFAULT_SESSION_ID = 'sakan-orders-2026-clean-v10';
+const FIREBASE_OPTED_IN_KEY = 'sakan_firebase_opted_in_v1';
+type FirebaseModule = typeof import('./lib/firebase');
 
 const LOCAL_STORAGE_DEVICE_ID_KEY = 'sakan_phone_device_id_v1';
 const LOCAL_STORAGE_BASE_PHONE_ID_KEY = 'sakan_base_phone_id_v1';
@@ -166,7 +152,7 @@ function getOrCreatePhoneDeviceId(): string {
     }
     const existing = localStorage.getItem(LOCAL_STORAGE_DEVICE_ID_KEY);
     if (existing && existing.trim()) {
-      return sanitizeTextInput(existing, 128);
+      return sanitizeTextInput(existing, 160);
     }
     const generated = getOrCreateBasePhoneId();
     localStorage.setItem(LOCAL_STORAGE_DEVICE_ID_KEY, generated);
@@ -302,7 +288,6 @@ export default function App() {
     ).filter((o) => !deleted.has(o.id));
   });
   const [masterAllOrders, setMasterAllOrders] = useState<RoommateOrderItem[]>([]);
-  const [mqttOrdersMap, setMqttOrdersMap] = useState<Record<string, RoommateOrderItem>>({});
 
   const [savedStudentName, setSavedStudentName] = useState<string>(getSavedStudentName);
   const [savedStudentRoom, setSavedStudentRoom] = useState<DormRoom | ''>(getSavedStudentRoom);
@@ -320,14 +305,21 @@ export default function App() {
     return false;
   });
   const [isMasterUnlocked, setIsMasterUnlocked] = useState(false);
-  const [masterFailedAttempts, setMasterFailedAttempts] = useState<number>(0);
-  const [masterLockedUntilMs, setMasterLockedUntilMs] = useState<number>(0);
+  const [supervisorToken, setSupervisorToken] = useState<string | null>(null);
+  const supervisorTokenRef = useRef<string | null>(null);
+  supervisorTokenRef.current = supervisorToken;
+  const [isSupervisorAuthLoading, setIsSupervisorAuthLoading] = useState(false);
   const [sessionStatus, setSessionStatus] = useState<SessionStatus>('open');
   const [isOrdersLocked, setIsOrdersLocked] = useState(false);
   const [isSummaryModalOpen, setIsSummaryModalOpen] = useState(false);
-  const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(() =>
-    Boolean(auth.currentUser)
-  );
+  const [firebaseOptedIn, setFirebaseOptedIn] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(FIREBASE_OPTED_IN_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [isFirebaseConnected, setIsFirebaseConnected] = useState<boolean>(false);
   const [isOffline, setIsOffline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   );
@@ -426,9 +418,9 @@ export default function App() {
 
   const { isInstallable, isInstalled, install } = usePWAInstall();
   const nameInputRef = useRef<HTMLInputElement | null>(null);
-  const mqttRef = useRef<SakanMqttSync | null>(null);
-  const mqttPushSubsRef = useRef<Record<string, PushSubscriptionJSON>>({});
   const myPushSubRef = useRef<PushSubscriptionJSON | null>(null);
+  const firebaseModuleRef = useRef<FirebaseModule | null>(null);
+  const firebaseUidRef = useRef<string>('sakan_default_owner');
   const lastKnownLockRef = useRef<boolean | null>(null);
   const lastKnownSessionStatusRef = useRef<SessionStatus | null>(null);
   const initialSyncSettledRef = useRef<boolean>(false);
@@ -573,28 +565,14 @@ export default function App() {
       persistSentVault((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
       setMyStudentOrders((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
       setMasterAllOrders((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
-      setMqttOrdersMap((prev) => {
-        const next: Record<string, RoommateOrderItem> = {};
-        for (const [id, ord] of Object.entries(prev)) {
-          if (filterOrdersAfterClearEpoch([ord], incomingClearedAtMs).length > 0) {
-            next[id] = ord;
-          }
-        }
-        return next;
-      });
       setStudentOrderSubmittedMsg(null);
     },
     [persistDrafts, persistSentVault]
   );
 
-  const handleSubscribedPush = useCallback(
-    (subJson: PushSubscriptionJSON) => {
-      myPushSubRef.current = subJson;
-      mqttPushSubsRef.current[deviceId] = subJson;
-      mqttRef.current?.publishPushSubscription(deviceId, subJson);
-    },
-    [deviceId]
-  );
+  const handleSubscribedPush = useCallback((subJson: PushSubscriptionJSON) => {
+    myPushSubRef.current = subJson;
+  }, []);
 
   const handleDismissNotifBanner = () => {
     setIsNotifBannerDismissed(true);
@@ -722,12 +700,27 @@ export default function App() {
 
   const firestoreKnownIdsRef = useRef<Set<string>>(new Set());
 
+  const loadFirebaseModule = useCallback(async (): Promise<FirebaseModule> => {
+    if (firebaseModuleRef.current) return firebaseModuleRef.current;
+    const mod = await import('./lib/firebase');
+    firebaseModuleRef.current = mod;
+    return mod;
+  }, []);
+
   const handleConnectFirebase = useCallback(async () => {
     try {
-      const user = await signInWithGoogle();
+      try {
+        localStorage.setItem(FIREBASE_OPTED_IN_KEY, 'true');
+      } catch {
+        // ignore
+      }
+      setFirebaseOptedIn(true);
+      const mod = await loadFirebaseModule();
+      const user = await mod.signInWithGoogle();
       if (user) {
+        firebaseUidRef.current = user.uid;
         setIsFirebaseConnected(true);
-        await ensureHouseMembershipInFirestore({
+        await mod.ensureHouseMembershipInFirestore({
           personName: savedStudentName || user.displayName || 'طالب السكن',
           roomNumber: savedStudentRoom || 'غرفة 404',
           isSupervisor: editionRef.current === 'master',
@@ -736,84 +729,91 @@ export default function App() {
     } catch {
       // User closed popup or blocked third-party auth
     }
-  }, [savedStudentName, savedStudentRoom]);
+  }, [loadFirebaseModule, savedStudentName, savedStudentRoom]);
 
-  // Subscribe to Firebase Firestore real-time updates (onSnapshot) when user is authenticated
+  // Subscribe to Firebase Firestore real-time updates ONLY when user explicitly opted in
   useEffect(() => {
+    if (!firebaseOptedIn) {
+      setIsFirebaseConnected(false);
+      return;
+    }
+
     let unsubFirestore: (() => void) | null = null;
+    let unsubAuth: (() => void) | null = null;
     let isCancelled = false;
 
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      if (unsubFirestore) {
-        unsubFirestore();
-        unsubFirestore = null;
-      }
-      if (!user) {
-        setIsFirebaseConnected(false);
-        void ensureFirebaseAnonymousIdentity();
-        return;
-      }
-      setIsFirebaseConnected(true);
-      try {
-        await ensureHouseMembershipInFirestore({
-          personName: getSavedStudentName() || user.displayName || 'طالب السكن',
-          roomNumber: getSavedStudentRoom() || 'غرفة 404',
-          isSupervisor: editionRef.current === 'master',
-        });
-      } catch {
-        // ignore initial bootstrap race
-      }
-      if (isCancelled) return;
-      unsubFirestore = subscribeToHouseSessionRealtime({
-          onSessionUpdate: (s) => {
-            applyIncomingSessionStatus(s.status);
-            applyIncomingDeliveryState(
-              s.deliveryFee >= 0 ? s.isDeliveryEnabled : false,
-              s.deliveryFee,
-              0
-            );
-            applyIncomingSyrianMenuState(s.isSyrianMenuEnabled, 0);
-          },
-          onItemsUpdate: (items) => {
-            const nextIds = new Set(items.map((i) => i.id));
-            const removedIds: string[] = [];
-            for (const oldId of firestoreKnownIdsRef.current) {
-              if (!nextIds.has(oldId)) {
-                removedIds.push(oldId);
-              }
-            }
-            firestoreKnownIdsRef.current = nextIds;
-
-            setMasterAllOrders(items);
-
-            if (removedIds.length > 0) {
-              setMyStudentOrders((prev) => prev.filter((o) => !removedIds.includes(o.id)));
-            }
-
-            setMqttOrdersMap((prev) => {
-              const next = { ...prev };
-              for (const remId of removedIds) {
-                delete next[remId];
-              }
-              for (const item of items) {
-                const existing = next[item.id];
-                if (!existing || item.updatedAt >= existing.updatedAt) {
-                  next[item.id] = item;
+    void loadFirebaseModule()
+      .then((mod) => {
+        if (isCancelled) return;
+        unsubAuth = mod.onAuthStateChanged(mod.auth, async (user) => {
+          if (unsubFirestore) {
+            unsubFirestore();
+            unsubFirestore = null;
+          }
+          if (!user) {
+            firebaseUidRef.current = 'sakan_default_owner';
+            setIsFirebaseConnected(false);
+            return;
+          }
+          firebaseUidRef.current = user.uid;
+          setIsFirebaseConnected(true);
+          try {
+            await mod.ensureHouseMembershipInFirestore({
+              personName: getSavedStudentName() || user.displayName || 'طالب السكن',
+              roomNumber: getSavedStudentRoom() || 'غرفة 404',
+              isSupervisor: editionRef.current === 'master',
+            });
+          } catch {
+            // ignore initial bootstrap race
+          }
+          if (isCancelled) return;
+          unsubFirestore = mod.subscribeToHouseSessionRealtime({
+            onSessionUpdate: (s) => {
+              applyIncomingSessionStatus(s.status);
+              applyIncomingDeliveryState(
+                s.deliveryFee >= 0 ? s.isDeliveryEnabled : false,
+                s.deliveryFee,
+                0
+              );
+              applyIncomingSyrianMenuState(s.isSyrianMenuEnabled, 0);
+            },
+            onItemsUpdate: (items) => {
+              const nextIds = new Set(items.map((i) => i.id));
+              const removedIds: string[] = [];
+              for (const oldId of firestoreKnownIdsRef.current) {
+                if (!nextIds.has(oldId)) {
+                  removedIds.push(oldId);
                 }
               }
-              return next;
-            });
-          },
+              firestoreKnownIdsRef.current = nextIds;
+
+              setMasterAllOrders(items);
+
+              if (removedIds.length > 0) {
+                setMyStudentOrders((prev) => prev.filter((o) => !removedIds.includes(o.id)));
+              }
+            },
+          });
         });
-    });
+      })
+      .catch(() => {
+        setIsFirebaseConnected(false);
+      });
+
     return () => {
       isCancelled = true;
-      unsubAuth();
+      if (unsubAuth) unsubAuth();
       if (unsubFirestore) unsubFirestore();
     };
-  }, [applyIncomingSessionStatus, applyIncomingDeliveryState, applyIncomingSyrianMenuState]);
+  }, [
+    firebaseOptedIn,
+    loadFirebaseModule,
+    applyIncomingSessionStatus,
+    applyIncomingDeliveryState,
+    applyIncomingSyrianMenuState,
+  ]);
 
-  // Merge server orders + Firestore onSnapshot orders + MQTT retained orders cleanly for Master & Summary Modal
+  // Merge server orders (+ optional Firebase onSnapshot orders) cleanly for Master & Summary Modal
   // IMPORTANT: Never includes unsent local student drafts — Supervisor ONLY sees orders after student clicks "إرسال الطلب للمشرف"
   const combinedAllOrders = useMemo(() => {
     const merged = new Map<string, RoommateOrderItem>();
@@ -833,18 +833,10 @@ export default function App() {
         }
       }
     }
-    for (const [id, ord] of Object.entries(mqttOrdersMap)) {
-      if (deletedIds.has(id)) continue;
-      if (filterOrdersAfterClearEpoch([ord], epoch).length === 0) continue;
-      const existing = merged.get(id);
-      if (!existing || ord.updatedAt >= existing.updatedAt) {
-        merged.set(id, ord);
-      }
-    }
     return Array.from(merged.values()).sort((a, b) =>
       b.createdAt.localeCompare(a.createdAt)
     );
-  }, [myStudentOrders, masterAllOrders, mqttOrdersMap, lastClearedAtMs]);
+  }, [myStudentOrders, masterAllOrders, lastClearedAtMs]);
 
   const matchesActiveStudent = useCallback(
     (ord: RoommateOrderItem) => {
@@ -858,7 +850,7 @@ export default function App() {
     [deviceId, savedStudentName, savedStudentRoom]
   );
 
-  // Student's ALREADY-SENT orders (persisted locally in localStorage vault + synced with server/MQTT until Supervisor clicks "مسح الكل")
+  // Student's ALREADY-SENT orders (persisted locally in localStorage vault + synced with server until Supervisor clicks "مسح الكل")
   const combinedMySentOrders = useMemo(() => {
     const merged = new Map<string, RoommateOrderItem>();
     const epoch = lastClearedAtMs;
@@ -877,9 +869,6 @@ export default function App() {
     for (const ord of persistedSentOrders) consider(ord);
     for (const ord of myStudentOrders) consider(ord);
     for (const ord of masterAllOrders) consider(ord);
-    for (const ord of Object.values(mqttOrdersMap)) {
-      if (ord.deviceId === deviceId) consider(ord);
-    }
 
     return Array.from(merged.values()).sort((a, b) =>
       b.createdAt.localeCompare(a.createdAt)
@@ -888,8 +877,6 @@ export default function App() {
     persistedSentOrders,
     myStudentOrders,
     masterAllOrders,
-    mqttOrdersMap,
-    deviceId,
     matchesActiveStudent,
     lastClearedAtMs,
   ]);
@@ -912,98 +899,24 @@ export default function App() {
     [myDraftOrders, combinedMySentOrders]
   );
 
-  // Connect to MQTT.js broker (wss://broker.emqx.io:8084/mqtt) for real-time cross-phone sync
-  useEffect(() => {
-    const sync = new SakanMqttSync({
-      roomCode: DEFAULT_ROOM_CODE,
-      onStatusChange: (status) => {
-        if (status === 'connected' && myPushSubRef.current) {
-          sync.publishPushSubscription(deviceId, myPushSubRef.current);
-        }
-      },
-      onLockStatusChange: (locked) => {
-        applyIncomingLockState(locked);
-      },
-      onSessionStatusChange: (status) => {
-        applyIncomingSessionStatus(status);
-      },
-      onDeliveryStatusChange: (enabled, fee, updatedAtMs) => {
-        applyIncomingDeliveryState(enabled, fee, updatedAtMs);
-      },
-      onSyrianMenuStatusChange: (enabled, updatedAtMs) => {
-        applyIncomingSyrianMenuState(enabled, updatedAtMs);
-      },
-      onClearEpochChange: (clearedAtMs) => {
-        applyClearEpoch(clearedAtMs);
-      },
-      onPushSubscriptionReceived: (subDeviceId, sub) => {
-        mqttPushSubsRef.current[subDeviceId] = sub;
-        fetch('/api/push/subscribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ subscription: sub }),
-        }).catch(() => {});
-      },
-      onOrderReceived: (orderId, order) => {
-        if (!order) {
-          markOrderDeletedLocally(orderId);
-          setMqttOrdersMap((prev) => {
-            const next = { ...prev };
-            delete next[orderId];
-            return next;
-          });
-          setMyStudentOrders((prev) => prev.filter((o) => o.id !== orderId));
-          setMasterAllOrders((prev) => prev.filter((o) => o.id !== orderId));
-          persistSentVault((prev) => prev.filter((o) => o.id !== orderId));
-          return;
-        }
+  const clearSupervisorSession = useCallback(() => {
+    supervisorTokenRef.current = null;
+    setSupervisorToken(null);
+    setIsMasterUnlocked(false);
+    setPasscodeInput('');
+  }, []);
 
-        if (filterOrdersAfterClearEpoch([order], lastClearedAtMsRef.current).length === 0) {
-          return;
-        }
+  const getSupervisorAuthHeaders = useCallback((): Record<string, string> => {
+    const token = supervisorTokenRef.current;
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }, []);
 
-        deletedOrderIdsRef.current.delete(orderId);
-        setMqttOrdersMap((prev) => {
-          const existing = prev[orderId];
-          if (existing && existing.updatedAt > order.updatedAt) {
-            return prev;
-          }
-          return { ...prev, [orderId]: order };
-        });
+  const handleSupervisorUnauthorized = useCallback(() => {
+    clearSupervisorSession();
+    setPasscodeError('انتهت جلسة المشرف — يرجى إدخال باسورد المشرف مرة أخرى.');
+  }, [clearSupervisorSession]);
 
-        // Keep student's persistent sent vault updated when Supervisor edits/marks paid/purchased
-        if (order.deviceId === deviceId) {
-          persistSentVault((prev) => {
-            const idx = prev.findIndex((o) => o.id === orderId);
-            if (idx === -1) return prev;
-            if (prev[idx].updatedAt > order.updatedAt) return prev;
-            const next = [...prev];
-            next[idx] = order;
-            return next;
-          });
-        }
-      },
-    });
-
-    sync.connect();
-    mqttRef.current = sync;
-
-    return () => {
-      sync.disconnect();
-      mqttRef.current = null;
-    };
-  }, [
-    applyIncomingLockState,
-    applyIncomingSessionStatus,
-    applyIncomingDeliveryState,
-    applyIncomingSyrianMenuState,
-    applyClearEpoch,
-    markOrderDeletedLocally,
-    persistSentVault,
-    deviceId,
-  ]);
-
-  // Fetch ONLY this phone's orders for Student Edition (+ allSessionItems for summary)
+  // Fetch ONLY this phone's orders for Student Edition
   const fetchMyPhoneOrders = useCallback(async () => {
     try {
       const res = await fetch(`/api/orders?mode=student&deviceId=${encodeURIComponent(deviceId)}`);
@@ -1039,13 +952,6 @@ export default function App() {
             // Do NOT wipe persisted local sent orders on cold server restart; only clear via clearEpoch
             setMyStudentOrders((prev) => filterOrdersAfterClearEpoch(prev, effectiveEpoch));
           }
-        }
-        if (Array.isArray(data.allSessionItems)) {
-          setMasterAllOrders(
-            filterOrdersAfterClearEpoch(data.allSessionItems, effectiveEpoch).filter(
-              (o) => !deletedOrderIdsRef.current.has(o.id)
-            )
-          );
         }
         if (
           data.sessionStatus === 'open' ||
@@ -1083,11 +989,19 @@ export default function App() {
     applyIncomingSyrianMenuState,
   ]);
 
-  // Fetch ALL phones' orders for Supervisor Edition (requires 0902 passcode)
+  // Fetch ALL phones' orders for Supervisor Edition (authenticated with HMAC Bearer token)
   const fetchMasterOrders = useCallback(async () => {
-    if (!isMasterUnlocked) return;
+    if (!isMasterUnlocked || !supervisorTokenRef.current) return;
     try {
-      const res = await fetch(`/api/orders?mode=master&passcode=${encodeURIComponent(MASTER_PASSCODE)}`);
+      const res = await fetch('/api/orders?mode=master', {
+        headers: {
+          ...getSupervisorAuthHeaders(),
+        },
+      });
+      if (res.status === 401) {
+        handleSupervisorUnauthorized();
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         if (typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0) {
@@ -1132,6 +1046,8 @@ export default function App() {
     }
   }, [
     isMasterUnlocked,
+    getSupervisorAuthHeaders,
+    handleSupervisorUnauthorized,
     applyClearEpoch,
     applyIncomingLockState,
     applyIncomingSessionStatus,
@@ -1144,10 +1060,24 @@ export default function App() {
   }, [fetchMyPhoneOrders]);
 
   useEffect(() => {
-    if (edition === 'master' && isMasterUnlocked) {
+    if (edition === 'master' && isMasterUnlocked && supervisorTokenRef.current) {
       fetchMasterOrders();
     }
-  }, [edition, isMasterUnlocked, fetchMasterOrders]);
+  }, [edition, isMasterUnlocked, supervisorToken, fetchMasterOrders]);
+
+  // Background polling fallback (every 5s) so serverless Vercel & offline recovery stay in sync
+  useEffect(() => {
+    if (isOffline) return;
+    const pollId = window.setInterval(() => {
+      void fetchMyPhoneOrders();
+      if (editionRef.current === 'master' && isMasterUnlocked && supervisorTokenRef.current) {
+        void fetchMasterOrders();
+      }
+    }, 5000);
+    return () => {
+      window.clearInterval(pollId);
+    };
+  }, [isOffline, isMasterUnlocked, fetchMyPhoneOrders, fetchMasterOrders]);
 
   // Subscribe to Server-Sent Events so any order or lock/sessionStatus change from any phone updates live
   useEffect(() => {
@@ -1175,7 +1105,7 @@ export default function App() {
         ) {
           applyIncomingSessionStatus(
             parsed.sessionStatus,
-            parsed.type === 'sessionStatus:changed'
+            parsed.type === 'session_status:changed'
           );
         } else if (typeof parsed.isOrdersLocked === 'boolean') {
           applyIncomingLockState(
@@ -1199,9 +1129,9 @@ export default function App() {
       } catch {
         // ignore parse errors
       }
-      fetchMyPhoneOrders();
-      if (isMasterUnlocked) {
-        fetchMasterOrders();
+      void fetchMyPhoneOrders();
+      if (isMasterUnlocked && supervisorTokenRef.current) {
+        void fetchMasterOrders();
       }
     };
     return () => {
@@ -1226,8 +1156,13 @@ export default function App() {
         Boolean(savedStudentName) &&
         Boolean(savedStudentRoom);
       setShowEntryScreen(!hasLogin);
-      setIsMasterUnlocked(false);
-      setPasscodeInput('');
+      if (supervisorTokenRef.current) {
+        void fetch('/api/supervisor/logout', {
+          method: 'POST',
+          headers: getSupervisorAuthHeaders(),
+        }).catch(() => {});
+      }
+      clearSupervisorSession();
       setPasscodeError(null);
       setStatusBanner(null);
     } else {
@@ -1310,11 +1245,13 @@ export default function App() {
     }
     setEdition('student');
     setShowEntryScreen(false);
-    void ensureHouseMembershipInFirestore({
-      personName: trimmedName,
-      roomNumber: normalizedRoom,
-      isSupervisor: false,
-    });
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      void firebaseModuleRef.current.ensureHouseMembershipInFirestore({
+        personName: trimmedName,
+        roomNumber: normalizedRoom,
+        isSupervisor: false,
+      });
+    }
     ensureNotificationPermission(handleSubscribedPush).then((perm) => setNotificationPermission(perm));
   };
 
@@ -1330,47 +1267,64 @@ export default function App() {
     } catch {
       // ignore
     }
+    if (supervisorTokenRef.current) {
+      void fetch('/api/supervisor/logout', {
+        method: 'POST',
+        headers: getSupervisorAuthHeaders(),
+      }).catch(() => {});
+    }
     setSavedStudentName('');
     setSavedStudentRoom('');
     setSavedStudentEmail('');
-    setIsMasterUnlocked(false);
-    setPasscodeInput('');
+    clearSupervisorSession();
     setPasscodeError(null);
     setEdition('student');
     setShowEntryScreen(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleUnlockMaster = (e: React.FormEvent) => {
+  const handleUnlockMaster = async (e: React.FormEvent) => {
     e.preventDefault();
-    const now = Date.now();
-    if (masterLockedUntilMs > now) {
-      const rem = Math.max(1, Math.ceil((masterLockedUntilMs - now) / 1000));
-      setPasscodeError(`تم إيقاف المحاولة مؤقتاً لمدة ${rem} ثانية لتجاوز عدد المحاولات المسموح.`);
+    const candidate = toEnglishDigits(passcodeInput).trim();
+    if (!candidate) {
+      setPasscodeError('يرجى إدخال باسورد المشرف.');
       return;
     }
 
-    if (verifyMasterPasscode(passcodeInput)) {
+    setIsSupervisorAuthLoading(true);
+    setPasscodeError(null);
+    try {
+      const res = await fetch('/api/supervisor/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: candidate }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.token) {
+        setPasscodeError(data.error || 'باسورد المشرف غير صحيح.');
+        return;
+      }
+      supervisorTokenRef.current = data.token;
+      setSupervisorToken(data.token);
       setIsMasterUnlocked(true);
-      setMasterFailedAttempts(0);
-      setMasterLockedUntilMs(0);
       setPasscodeError(null);
       setPasscodeInput('');
-      void ensureHouseMembershipInFirestore({
-        personName: savedStudentName || 'مشرف السكن',
-        roomNumber: savedStudentRoom || 'غرفة 404',
-        isSupervisor: true,
-      });
+      if (firebaseOptedIn && firebaseModuleRef.current) {
+        void firebaseModuleRef.current.ensureHouseMembershipInFirestore({
+          personName: savedStudentName || 'مشرف السكن',
+          roomNumber: savedStudentRoom || 'غرفة 404',
+          isSupervisor: true,
+        });
+      }
       ensureNotificationPermission(handleSubscribedPush).then((perm) => setNotificationPermission(perm));
-    } else {
-      const rate = evaluateAttemptRateLimit(masterFailedAttempts, masterLockedUntilMs, now);
-      setMasterFailedAttempts(rate.nextFailedAttempts);
-      setMasterLockedUntilMs(rate.nextLockedUntilMs);
-      setPasscodeError(
-        rate.isLocked
-          ? rate.errorAr || 'تم إيقاف المحاولة مؤقتاً لمدة 60 ثانية.'
-          : `الباسورد غير صحيح — ${rate.errorAr || 'نسخة المشرف محمية بباسورد.'}`
-      );
+    } catch {
+      setPasscodeError('تعذر الاتصال بالخادم للتحقق من باسورد المشرف.');
+    } finally {
+      setIsSupervisorAuthLoading(false);
     }
   };
 
@@ -1534,20 +1488,14 @@ export default function App() {
 
       persistSentVault(updatedList);
       setMyStudentOrders(updatedList);
-      setMqttOrdersMap((prev) => {
-        const next = { ...prev };
-        for (const u of updatedList) {
-          next[u.id] = u;
-        }
-        return next;
-      });
 
-      for (const u of updatedList) {
-        mqttRef.current?.publishOrder(u);
-        void updateOrderItemStudentFieldsInFirestore(u.id, {
-          paymentMethod: nextMethod,
-          cashPaidAmount: u.cashPaidAmount,
-        });
+      if (firebaseOptedIn && firebaseModuleRef.current) {
+        for (const u of updatedList) {
+          void firebaseModuleRef.current.updateOrderItemStudentFieldsInFirestore(u.id, {
+            paymentMethod: nextMethod,
+            cashPaidAmount: u.cashPaidAmount,
+          });
+        }
       }
 
       try {
@@ -1564,7 +1512,7 @@ export default function App() {
         // ignore network error
       }
     },
-    [deviceId, myEffectiveDeliveryFee, isCurrentStudentDeliveryExempt, persistSentVault]
+    [deviceId, myEffectiveDeliveryFee, isCurrentStudentDeliveryExempt, firebaseOptedIn, persistSentVault]
   );
 
   // Adding an item in OrderFormCard saves ONLY to local draft cart (never sent to Supervisor until clicking "إرسال الطلب للمشرف")
@@ -1591,12 +1539,12 @@ export default function App() {
 
     const nowIso = new Date().toISOString();
     const newId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const currentUid = auth.currentUser?.uid || 'sakan_default_owner';
+    const currentUid = firebaseUidRef.current || 'sakan_default_owner';
 
     const newDraftOrder: RoommateOrderItem = {
       id: newId,
       deviceId,
-      sessionId: DEFAULT_ROOM_CODE,
+      sessionId: DEFAULT_SESSION_ID,
       sessionOwnerId: currentUid,
       authorUid: currentUid,
       memberUids: [currentUid],
@@ -1621,7 +1569,7 @@ export default function App() {
     setStudentOrderSubmittedMsg(null);
   };
 
-  // Explicit submission: ONLY here do student draft items get published to Supervisor (MQTT + Express + Firestore + local persistent vault)
+  // Explicit submission: ONLY here do student draft items get published to Supervisor (Express API + optional Firestore + local persistent vault)
   const handleSubmitStudentOrdersToSupervisor = async () => {
     if (isOrdersLocked || !canModifyOrdersInSession(sessionStatus)) {
       setStatusBanner('الطلبات مقفولة حالياً من المشرف — لا يمكن إرسال طلبات جديدة.');
@@ -1662,22 +1610,18 @@ export default function App() {
       persistSentVault(finalOrders);
       persistDrafts([]);
       setMyStudentOrders(finalOrders);
-      setMqttOrdersMap((prev) => {
-        const next = { ...prev };
-        for (const ord of finalOrders) {
-          deletedOrderIdsRef.current.delete(ord.id);
-          next[ord.id] = ord;
-        }
-        return next;
-      });
-
-      // 2. Publish to MQTT cloud & Firebase Firestore
       for (const ord of finalOrders) {
-        mqttRef.current?.publishOrder(ord);
-        void saveOrderItemToFirestore(ord);
+        deletedOrderIdsRef.current.delete(ord.id);
       }
 
-      // 3. Persist to Express backend API
+      // 2. Optional Firebase Firestore publish (only when opted in)
+      if (firebaseOptedIn && firebaseModuleRef.current) {
+        for (const ord of finalOrders) {
+          void firebaseModuleRef.current.saveOrderItemToFirestore(ord);
+        }
+      }
+
+      // 3. Persist to Express / Vercel backend API
       try {
         for (const ord of finalOrders) {
           await fetch('/api/orders', {
@@ -1711,7 +1655,7 @@ export default function App() {
           }),
         });
       } catch {
-        // ignore network errors — order remains persisted in local vault & MQTT
+        // ignore network errors — order remains persisted in local vault
       }
 
       const changeVal =
@@ -1784,12 +1728,19 @@ export default function App() {
           : newTotalReq
         : 0;
 
-    void updateOrderItemStudentFieldsInFirestore(orderId, { qty: clamped });
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      void firebaseModuleRef.current.updateOrderItemStudentFieldsInFirestore(orderId, {
+        qty: clamped,
+      });
+    }
 
     try {
       await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(isSupervisor ? getSupervisorAuthHeaders() : {}),
+        },
         body: JSON.stringify({
           deviceId,
           quantity: clamped,
@@ -1808,18 +1759,12 @@ export default function App() {
     const nowIso = new Date().toISOString();
     const hasPendingChange = summary.paymentMethod === 'cash' && summary.changeDue > 0;
 
-    for (const item of summary.items) {
-      const paidOrder: RoommateOrderItem = {
-        ...item,
-        isPaid: true,
-        isChangeReturned: !hasPendingChange,
-        updatedAt: nowIso,
-      };
-      setMqttOrdersMap((prev) => ({ ...prev, [item.id]: paidOrder }));
-      mqttRef.current?.publishOrder(paidOrder);
-      void updateOrderItemSupervisorFieldsInFirestore(item.id, {
-        isPaid: true,
-      });
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      for (const item of summary.items) {
+        void firebaseModuleRef.current.updateOrderItemSupervisorFieldsInFirestore(item.id, {
+          isPaid: true,
+        });
+      }
     }
 
     setMasterAllOrders((prev) =>
@@ -1849,15 +1794,18 @@ export default function App() {
     );
 
     try {
-      await fetch('/api/orders/settle-roommate', {
+      const res = await fetch('/api/orders/settle-roommate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
         body: JSON.stringify({
-          passcode: MASTER_PASSCODE,
           orderIds: itemIds,
           action: 'mark_paid',
         }),
       });
+      if (res.status === 401) handleSupervisorUnauthorized();
     } catch {
       // ignore
     }
@@ -1881,21 +1829,14 @@ export default function App() {
         : 0;
     const firstId = summary.items[0].id;
 
-    for (const item of summary.items) {
-      const nextCashForItem = item.id === firstId ? targetTotalCash : 0;
-      const updatedOrder: RoommateOrderItem = {
-        ...item,
-        isPaid: true,
-        cashPaidAmount: nextCashForItem,
-        isChangeReturned: cleanChange === 0,
-        updatedAt: nowIso,
-      };
-      setMqttOrdersMap((prev) => ({ ...prev, [item.id]: updatedOrder }));
-      mqttRef.current?.publishOrder(updatedOrder);
-      void updateOrderItemSupervisorFieldsInFirestore(item.id, {
-        isPaid: true,
-        cashPaidAmount: nextCashForItem,
-      });
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      for (const item of summary.items) {
+        const nextCashForItem = item.id === firstId ? targetTotalCash : 0;
+        void firebaseModuleRef.current.updateOrderItemSupervisorFieldsInFirestore(item.id, {
+          isPaid: true,
+          cashPaidAmount: nextCashForItem,
+        });
+      }
     }
 
     const applyLocalChange = (list: RoommateOrderItem[]) =>
@@ -1914,17 +1855,20 @@ export default function App() {
     setMyStudentOrders(applyLocalChange);
 
     try {
-      await fetch('/api/orders/settle-roommate', {
+      const res = await fetch('/api/orders/settle-roommate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
         body: JSON.stringify({
-          passcode: MASTER_PASSCODE,
           orderIds: itemIds,
           action: cleanChange === 0 ? 'return_change' : 'set_change',
           totalRequired: summary.totalRequired,
           changeAmount: cleanChange,
         }),
       });
+      if (res.status === 401) handleSupervisorUnauthorized();
     } catch {
       // ignore
     }
@@ -1951,34 +1895,19 @@ export default function App() {
     const deletedSet = new Set(deletedOrderIds);
     const updatedById = new Map(updatedOrders.map((o) => [o.id, o]));
 
-    // 1. Update MQTT map + publish updated/added orders + remove deleted orders
-    setMqttOrdersMap((prev) => {
-      const next = { ...prev };
+    if (firebaseOptedIn && firebaseModuleRef.current) {
       for (const delId of deletedOrderIds) {
-        delete next[delId];
+        void firebaseModuleRef.current.deleteOrderItemFromFirestore(delId);
       }
-      for (const item of [...updatedOrders, ...addedOrders]) {
-        next[item.id] = item;
+      for (const item of updatedOrders) {
+        void firebaseModuleRef.current.updateOrderItemSupervisorFieldsInFirestore(item.id, {
+          isPaid: item.isPaid,
+          cashPaidAmount: item.cashPaidAmount,
+        });
       }
-      return next;
-    });
-
-    for (const delId of deletedOrderIds) {
-      mqttRef.current?.deleteOrder(delId);
-      void deleteOrderItemFromFirestore(delId);
-    }
-
-    for (const item of updatedOrders) {
-      mqttRef.current?.publishOrder(item);
-      void updateOrderItemSupervisorFieldsInFirestore(item.id, {
-        isPaid: item.isPaid,
-        cashPaidAmount: item.cashPaidAmount,
-      });
-    }
-
-    for (const item of addedOrders) {
-      mqttRef.current?.publishOrder(item);
-      void saveOrderItemToFirestore(item);
+      for (const item of addedOrders) {
+        void firebaseModuleRef.current.saveOrderItemToFirestore(item);
+      }
     }
 
     // 2. Update React local lists
@@ -1998,17 +1927,17 @@ export default function App() {
       return applyListUpdate(prev);
     });
 
-    // 3. Persist to Express backend API
+    // 3. Persist to authenticated backend API
     try {
-      await Promise.all([
+      const authHeaders = getSupervisorAuthHeaders();
+      const responses = await Promise.all([
         ...deletedOrderIds.map((delId) =>
           fetch(`/api/orders/${encodeURIComponent(delId)}`, {
             method: 'DELETE',
             headers: {
               'Content-Type': 'application/json',
-              'x-master-passcode': MASTER_PASSCODE,
+              ...authHeaders,
             },
-            body: JSON.stringify({ passcode: MASTER_PASSCODE }),
           })
         ),
         ...updatedOrders.map((item) =>
@@ -2016,10 +1945,9 @@ export default function App() {
             method: 'PATCH',
             headers: {
               'Content-Type': 'application/json',
-              'x-master-passcode': MASTER_PASSCODE,
+              ...authHeaders,
             },
             body: JSON.stringify({
-              passcode: MASTER_PASSCODE,
               roommateName: item.roommateName,
               roomNumber: item.roomNumber,
               itemName: item.itemName,
@@ -2036,13 +1964,20 @@ export default function App() {
         ...addedOrders.map((item) =>
           fetch('/api/orders', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...authHeaders,
+            },
             body: JSON.stringify(item),
           })
         ),
       ]);
+      if (responses.some((r) => r.status === 401)) {
+        handleSupervisorUnauthorized();
+        return;
+      }
     } catch {
-      // ignore offline backend errors — MQTT + localStorage already synced
+      // ignore offline backend errors — localStorage already synced
     }
 
     setStatusBanner(`تم حفظ تعديلات طلبات وحساب ${draft.roommateName} بنجاح ✅`);
@@ -2056,17 +1991,12 @@ export default function App() {
     const itemIds = summary.items.map((i) => i.id);
     const nowIso = new Date().toISOString();
 
-    for (const item of summary.items) {
-      const updatedOrder: RoommateOrderItem = {
-        ...item,
-        isDelivered: targetDeliveredState,
-        updatedAt: nowIso,
-      };
-      setMqttOrdersMap((prev) => ({ ...prev, [item.id]: updatedOrder }));
-      mqttRef.current?.publishOrder(updatedOrder);
-      void updateOrderItemSupervisorFieldsInFirestore(item.id, {
-        isDelivered: targetDeliveredState,
-      });
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      for (const item of summary.items) {
+        void firebaseModuleRef.current.updateOrderItemSupervisorFieldsInFirestore(item.id, {
+          isDelivered: targetDeliveredState,
+        });
+      }
     }
 
     setMasterAllOrders((prev) =>
@@ -2094,15 +2024,18 @@ export default function App() {
     );
 
     try {
-      await fetch('/api/orders/deliver-roommate', {
+      const res = await fetch('/api/orders/deliver-roommate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
         body: JSON.stringify({
-          passcode: MASTER_PASSCODE,
           orderIds: itemIds,
           targetDeliveredState,
         }),
       });
+      if (res.status === 401) handleSupervisorUnauthorized();
     } catch {
       // ignore
     }
@@ -2115,17 +2048,12 @@ export default function App() {
     const nowIso = new Date().toISOString();
     const matching = combinedAllOrders.filter((o) => o.normalizedItemKey === normalizedKey);
 
-    for (const ord of matching) {
-      const updated: RoommateOrderItem = {
-        ...ord,
-        isPurchased: targetPurchasedState,
-        updatedAt: nowIso,
-      };
-      setMqttOrdersMap((prev) => ({ ...prev, [ord.id]: updated }));
-      mqttRef.current?.publishOrder(updated);
-      void updateOrderItemSupervisorFieldsInFirestore(ord.id, {
-        isPurchased: targetPurchasedState,
-      });
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      for (const ord of matching) {
+        void firebaseModuleRef.current.updateOrderItemSupervisorFieldsInFirestore(ord.id, {
+          isPurchased: targetPurchasedState,
+        });
+      }
     }
 
     setMasterAllOrders((prev) =>
@@ -2137,15 +2065,18 @@ export default function App() {
     );
 
     try {
-      await fetch('/api/orders/toggle-group', {
+      const res = await fetch('/api/orders/toggle-group', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
         body: JSON.stringify({
-          passcode: MASTER_PASSCODE,
           normalizedKey,
           targetPurchasedState,
         }),
       });
+      if (res.status === 401) handleSupervisorUnauthorized();
     } catch {
       // ignore
     }
@@ -2158,7 +2089,7 @@ export default function App() {
       return;
     }
 
-    // Deleting a local draft item never touches Supervisor, MQTT, or backend API
+    // Deleting a local draft item never touches Supervisor or backend API
     if (!isSupervisor && draftOrderIdsSet.has(orderId)) {
       setDeleteOrderSignal((prev) => prev + 1);
       persistDrafts((prev) => prev.filter((o) => o.id !== orderId));
@@ -2187,22 +2118,24 @@ export default function App() {
     persistSentVault((prev) => prev.filter((o) => o.id !== orderId));
     setMyStudentOrders((prev) => prev.filter((o) => o.id !== orderId));
     setMasterAllOrders((prev) => prev.filter((o) => o.id !== orderId));
-    setMqttOrdersMap((prev) => {
-      const next = { ...prev };
-      delete next[orderId];
-      return next;
-    });
 
-    mqttRef.current?.deleteOrder(orderId);
-    void deleteOrderItemFromFirestore(orderId);
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      void firebaseModuleRef.current.deleteOrderItemFromFirestore(orderId);
+    }
 
     try {
-      await fetch(
-        `/api/orders/${encodeURIComponent(orderId)}?deviceId=${encodeURIComponent(
-          deviceId
-        )}&passcode=${encodeURIComponent(isMasterUnlocked ? MASTER_PASSCODE : '')}`,
-        { method: 'DELETE' }
+      const res = await fetch(
+        `/api/orders/${encodeURIComponent(orderId)}?deviceId=${encodeURIComponent(deviceId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            ...(isSupervisor ? getSupervisorAuthHeaders() : {}),
+          },
+        }
       );
+      if (isSupervisor && res.status === 401) {
+        handleSupervisorUnauthorized();
+      }
     } catch {
       // ignore
     }
@@ -2228,6 +2161,32 @@ export default function App() {
     }
   };
 
+  const handleDecrementSyrianItem = async (itemName: string) => {
+    const targetKey = normalizeArabicItemName(itemName);
+    const matchingDraft = myDraftOrders.find(
+      (o) => o.itemName === itemName || o.normalizedItemKey === targetKey
+    );
+    if (matchingDraft) {
+      if (matchingDraft.quantity > 1) {
+        await handleUpdateOrderQuantity(matchingDraft.id, matchingDraft.quantity - 1);
+      } else {
+        await handleDeleteOrder(matchingDraft.id);
+      }
+      return;
+    }
+
+    const matchingSent = combinedMySentOrders.find(
+      (o) => o.itemName === itemName || o.normalizedItemKey === targetKey
+    );
+    if (matchingSent) {
+      if (matchingSent.quantity > 1) {
+        await handleUpdateOrderQuantity(matchingSent.id, matchingSent.quantity - 1);
+      } else {
+        await handleDeleteOrder(matchingSent.id);
+      }
+    }
+  };
+
   // Supervisor single-button status cycle: مفتوح -> اتبعت -> وصل -> مفتوح
   const handleAdvanceSessionStatus = async () => {
     await ensureNotificationPermission(handleSubscribedPush).then((perm) =>
@@ -2242,25 +2201,23 @@ export default function App() {
     setIsOrdersLocked(nextLocked);
 
     triggerSessionStatusNotification(nextStatus, true, { isSupervisor: true });
-    mqttRef.current?.publishSessionStatus(nextStatus);
-    mqttRef.current?.publishLockStatus(nextLocked);
-    void updateSessionStatusInFirestore(nextStatus);
-
-    const studentSubscriptions = Object.entries(mqttPushSubsRef.current)
-      .filter(([subDeviceId]) => subDeviceId !== deviceId)
-      .map(([, sub]) => sub);
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      void firebaseModuleRef.current.updateSessionStatusInFirestore(nextStatus);
+    }
 
     try {
-      await fetch('/api/orders/session-status', {
+      const res = await fetch('/api/orders/session-status', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
         body: JSON.stringify({
-          passcode: MASTER_PASSCODE,
           status: nextStatus,
-          subscriptions: studentSubscriptions,
           excludeEndpoint: myPushSubRef.current?.endpoint,
         }),
       });
+      if (res.status === 401) handleSupervisorUnauthorized();
     } catch {
       // ignore
     }
@@ -2279,25 +2236,23 @@ export default function App() {
     setSessionStatus(nextStatus);
     // Supervisor toggles orders: play sound without vibrating the Supervisor's own phone
     triggerSupervisorLockNotification(nextLocked, true, { isSupervisor: true });
-    mqttRef.current?.publishLockStatus(nextLocked);
-    mqttRef.current?.publishSessionStatus(nextStatus);
-    void updateSessionStatusInFirestore(nextStatus);
-
-    const studentSubscriptions = Object.entries(mqttPushSubsRef.current)
-      .filter(([subDeviceId]) => subDeviceId !== deviceId)
-      .map(([, sub]) => sub);
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      void firebaseModuleRef.current.updateSessionStatusInFirestore(nextStatus);
+    }
 
     try {
-      await fetch('/api/orders/lock', {
+      const res = await fetch('/api/orders/lock', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
         body: JSON.stringify({
-          passcode: MASTER_PASSCODE,
           locked: nextLocked,
-          subscriptions: studentSubscriptions,
           excludeEndpoint: myPushSubRef.current?.endpoint,
         }),
       });
+      if (res.status === 401) handleSupervisorUnauthorized();
     } catch {
       // ignore
     }
@@ -2317,23 +2272,27 @@ export default function App() {
     } catch {
       // ignore
     }
-    mqttRef.current?.publishDeliveryStatus(nextEnabled, cleanFee, nowMs);
-    void updateSessionConfigInFirestore({
-      isDeliveryEnabled: nextEnabled,
-      deliveryFee: cleanFee,
-    });
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      void firebaseModuleRef.current.updateSessionConfigInFirestore({
+        isDeliveryEnabled: nextEnabled,
+        deliveryFee: cleanFee,
+      });
+    }
 
     try {
-      await fetch('/api/orders/delivery', {
+      const res = await fetch('/api/orders/delivery', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
         body: JSON.stringify({
-          passcode: MASTER_PASSCODE,
           enabled: nextEnabled,
           fee: cleanFee,
           updatedAtMs: nowMs,
         }),
       });
+      if (res.status === 401) handleSupervisorUnauthorized();
     } catch {
       // ignore
     }
@@ -2351,21 +2310,25 @@ export default function App() {
     } catch {
       // ignore
     }
-    mqttRef.current?.publishSyrianMenuStatus(nextEnabled, nowMs);
-    void updateSessionConfigInFirestore({
-      isSyrianMenuEnabled: nextEnabled,
-    });
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      void firebaseModuleRef.current.updateSessionConfigInFirestore({
+        isSyrianMenuEnabled: nextEnabled,
+      });
+    }
 
     try {
-      await fetch('/api/orders/syrian-menu', {
+      const res = await fetch('/api/orders/syrian-menu', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
         body: JSON.stringify({
-          passcode: MASTER_PASSCODE,
           enabled: nextEnabled,
           updatedAtMs: nowMs,
         }),
       });
+      if (res.status === 401) handleSupervisorUnauthorized();
     } catch {
       // ignore
     }
@@ -2434,18 +2397,16 @@ export default function App() {
   const handleClearAllOrders = async () => {
     const clearedAtMs = Date.now();
     const allIds = combinedAllOrders.map((o) => o.id);
-    mqttRef.current?.clearAllOrders(allIds, clearedAtMs);
-    mqttRef.current?.publishLockStatus(false);
-    mqttRef.current?.publishSessionStatus('open');
-    for (const id of allIds) {
-      void deleteOrderItemFromFirestore(id);
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      for (const id of allIds) {
+        void firebaseModuleRef.current.deleteOrderItemFromFirestore(id);
+      }
+      void firebaseModuleRef.current.updateSessionStatusInFirestore('open');
     }
-    void updateSessionStatusInFirestore('open');
 
     applyClearEpoch(clearedAtMs);
     setMasterAllOrders([]);
     setMyStudentOrders([]);
-    setMqttOrdersMap({});
     persistSentVault([]);
     persistDrafts([]);
     lastKnownLockRef.current = false;
@@ -2454,11 +2415,18 @@ export default function App() {
     setSessionStatus('open');
 
     try {
-      await fetch('/api/orders/clear', {
+      const res = await fetch('/api/orders/clear', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: MASTER_PASSCODE, clearedAtMs }),
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
+        body: JSON.stringify({ clearedAtMs }),
       });
+      if (res.status === 401) {
+        handleSupervisorUnauthorized();
+        return;
+      }
     } catch {
       // ignore
     }
@@ -2511,14 +2479,10 @@ export default function App() {
     <div
       id="top"
       data-theme={theme}
-      className="min-h-screen flex flex-col bg-slate-50 text-slate-900 transition-colors duration-300"
+      className="min-h-screen overflow-x-clip flex flex-col bg-slate-50 text-slate-900 transition-colors duration-300"
     >
       {/* Top Bar with Student Profile Gear Icon + Theme Toggle + Log Out */}
       <TopBar
-        edition={edition}
-        onSelectEdition={(nextEd) => {
-          handleSelectEdition(nextEd);
-        }}
         onOpenInstallModal={() => setIsInstallModalOpen(true)}
         isInstalled={isInstalled}
         onOpenEntryScreen={() => {
@@ -2577,7 +2541,7 @@ export default function App() {
         onSaveProfile={handleStudentUpdateProfile}
       />
 
-      {/* PWA / APK Installation Modal */}
+      {/* PWA Installation Modal */}
       <PWAInstallModal
         isOpen={isInstallModalOpen}
         onClose={() => setIsInstallModalOpen(false)}
@@ -2585,7 +2549,7 @@ export default function App() {
         onTriggerNativeInstall={install}
       />
 
-      {/* Master Summary Strip ONLY in Master Edition after Passcode 0902 is verified */}
+      {/* Master Summary Strip ONLY in Master Edition after Supervisor authentication */}
       {!showEntryScreen && edition === 'master' && isMasterUnlocked && (
         <SessionToolbar
           financials={financials}
@@ -2603,24 +2567,8 @@ export default function App() {
       )}
 
       {/* Main Workspace */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-8 py-6">
-        {!showEntryScreen && edition === 'master' && isMasterUnlocked && statusBanner && (
-          <div
-            role="status"
-            className="mb-6 p-3.5 rounded-xl bg-slate-900 text-white text-xs sm:text-sm font-medium flex items-center justify-between gap-4"
-          >
-            <span>{statusBanner}</span>
-            <button
-              type="button"
-              onClick={() => setStatusBanner(null)}
-              className="text-xs text-slate-300 hover:text-white underline shrink-0 cursor-pointer"
-            >
-              إخفاء
-            </button>
-          </div>
-        )}
-
-        {/* START / ENTRY SCREEN (صفحة تسجيل الدخول بـ Gmail والباسورد والـ OTP والاسم والغرفة وكود السكن) */}
+      <main className="flex-1 w-full">
+        {/* START / ENTRY SCREEN */}
         {showEntryScreen && (
           <EntryScreen
             initialName={savedStudentName}
@@ -2628,90 +2576,112 @@ export default function App() {
             initialEmail={savedStudentEmail}
             onSaveStudentProfileAndEnter={handleSaveStudentProfileAndEnter}
             onEnterEdition={handleSelectEdition}
+            onOpenInstallModal={() => setIsInstallModalOpen(true)}
+            isInstalled={isInstalled}
+            theme={theme}
+            onToggleTheme={handleToggleTheme}
           />
         )}
 
-        {/* EDITION 1: STUDENT EDITION ONLY (فورم الطالب + طلباتك الخاصة بجهازك فقط) */}
-        {!showEntryScreen && edition === 'student' && (
-          <div id="student-edition" className="max-w-xl mx-auto space-y-6">
-            {!isNotifBannerDismissed && (
-              <div className="p-3.5 rounded-2xl bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                {notificationPermission !== 'granted' ? (
-                  <>
-                    <div className="space-y-0.5">
-                      <div className="text-xs font-extrabold text-slate-900">
-                        إشعارات الموبايل وأنت قافل التطبيق 🔔
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        فعّلها مرة واحدة علشان يوصلك إشعار على شاشة القفل أول ما المشرف يفتح طلب جديد أو لما الطلب يوصل السكن.
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const perm = await ensureNotificationPermission(handleSubscribedPush);
-                          setNotificationPermission(perm);
-                          playSupervisorLockSound(isOrdersLocked);
-                        }}
-                        className="min-h-[38px] px-3.5 py-2 text-xs font-bold text-white bg-amber-700 hover:bg-amber-800 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        تفعيل إشعارات الموبايل 🔔
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleDismissNotifBanner}
-                        className="min-h-[38px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        إزالة
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="space-y-0.5">
-                      <div className="text-xs font-extrabold text-emerald-800">
-                        إشعارات الخلفية وشاشة القفل مفعّلة على موبايلك ✅
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        {backgroundTestPending
-                          ? 'اقفل التطبيق خالص دلوقتي أو اقفل شاشة الموبايل — هيوصلك الإشعار بالصوت خلال 4 ثواني...'
-                          : 'هيوصلك إشعار بالصوت على التليفون تلقائياً أول ما المشرف يفتح طلب جديد أو يغير الحالة إلى "وصل".'}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={backgroundTestPending}
-                        onClick={async () => {
-                          setBackgroundTestPending(true);
-                          await scheduleDelayedBackgroundPushTest(
-                            isOrdersLocked,
-                            4000,
-                            Object.values(mqttPushSubsRef.current)
-                          );
-                          window.setTimeout(() => {
-                            setBackgroundTestPending(false);
-                          }, 4500);
-                        }}
-                        className="min-h-[36px] px-3 py-1.5 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        {backgroundTestPending
-                          ? 'اقفل التطبيق الآن (4 ثواني)...'
-                          : 'تجربة الإشعار وأنت قافل التطبيق 📱'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleDismissNotifBanner}
-                        className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-rose-700 hover:text-rose-800 bg-rose-50 hover:bg-rose-100 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        إزالة
-                      </button>
-                    </div>
-                  </>
-                )}
+        {!showEntryScreen && (
+          <div className="max-w-5xl w-full mx-auto px-4 sm:px-8 py-6">
+            {edition === 'master' && isMasterUnlocked && statusBanner && (
+              <div
+                role="status"
+                className="mb-6 p-3.5 rounded-xl bg-slate-900 text-white text-xs sm:text-sm font-medium flex items-center justify-between gap-4"
+              >
+                <span>{statusBanner}</span>
+                <button
+                  type="button"
+                  onClick={() => setStatusBanner(null)}
+                  className="text-xs text-slate-300 hover:text-white underline shrink-0 cursor-pointer"
+                >
+                  إخفاء
+                </button>
               </div>
             )}
+
+            {/* EDITION 1: STUDENT EDITION ONLY (فورم الطالب + طلباتك الخاصة بجهازك فقط) */}
+            {edition === 'student' && (
+              <div id="student-edition" className="max-w-xl mx-auto space-y-6">
+                {!isNotifBannerDismissed && (
+                  <div className="p-3.5 rounded-2xl bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                    {notificationPermission !== 'granted' ? (
+                      <>
+                        <div className="space-y-0.5">
+                          <div className="text-xs font-extrabold text-slate-900">
+                            إشعارات الموبايل وأنت قافل التطبيق 🔔
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            فعّلها مرة واحدة علشان يوصلك إشعار على شاشة القفل أول ما المشرف يفتح طلب جديد أو لما الطلب يوصل السكن.
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const perm = await ensureNotificationPermission(handleSubscribedPush);
+                              setNotificationPermission(perm);
+                              playSupervisorLockSound(isOrdersLocked);
+                            }}
+                            className="min-h-[38px] px-3.5 py-2 text-xs font-bold text-white bg-amber-700 hover:bg-amber-800 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            تفعيل إشعارات الموبايل 🔔
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDismissNotifBanner}
+                            className="min-h-[38px] px-3 py-2 text-xs font-semibold text-slate-500 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            إزالة
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="space-y-0.5">
+                          <div className="text-xs font-extrabold text-emerald-800">
+                            إشعارات الخلفية وشاشة القفل مفعّلة على موبايلك ✅
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {backgroundTestPending
+                              ? 'اقفل التطبيق خالص دلوقتي أو اقفل شاشة الموبايل — هيوصلك الإشعار بالصوت خلال 4 ثواني...'
+                              : 'هيوصلك إشعار بالصوت على التليفون تلقائياً أول ما المشرف يفتح طلب جديد أو يغير الحالة إلى "وصل".'}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={backgroundTestPending}
+                            onClick={async () => {
+                              setBackgroundTestPending(true);
+                              await scheduleDelayedBackgroundPushTest(
+                                isOrdersLocked,
+                                4000,
+                                myPushSubRef.current ? [myPushSubRef.current] : []
+                              );
+                              window.setTimeout(() => {
+                                setBackgroundTestPending(false);
+                              }, 4500);
+                            }}
+                            className="min-h-[36px] px-3 py-1.5 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            {backgroundTestPending
+                              ? 'اقفل التطبيق الآن (4 ثواني)...'
+                              : 'تجربة الإشعار وأنت قافل التطبيق 📱'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDismissNotifBanner}
+                            className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-rose-700 hover:text-rose-800 bg-rose-50 hover:bg-rose-100 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            إزالة
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
 
             <OrderFormCard
               nameInputRef={nameInputRef}
@@ -2723,7 +2693,9 @@ export default function App() {
               savedStudentRoom={savedStudentRoom}
               savedStudentEmail={savedStudentEmail}
               ordersCount={combinedMyStudentOrders.length}
+              studentOrders={combinedMyStudentOrders}
               deleteSignal={deleteOrderSignal}
+              onDecrementSyrianItem={handleDecrementSyrianItem}
               onAddOrder={handleAddOrder}
             />
 
@@ -2811,375 +2783,460 @@ export default function App() {
                     </div>
                   )}
 
-                  <div className="divide-y divide-slate-100">
-                    {combinedMyStudentOrders.map((order) => {
-                      const lineTotal = Math.round(order.quantity * order.unitPrice * 100) / 100;
-                      const isDraftItem = draftOrderIdsSet.has(order.id);
-                      return (
-                        <div
-                          key={order.id}
-                          className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                        >
-                          <div className="flex flex-wrap items-center gap-2 text-sm">
-                            <span className="font-bold text-amber-800 font-mono tabular-nums">
-                              {order.quantity} × {order.itemName}
-                            </span>
-                            <span
-                              className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
-                                isDraftItem
-                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                              }`}
+                  {isSyrianMenuEnabled ? (
+                    <div
+                      id="syrian-student-receipt"
+                      className="rounded-2xl bg-slate-50 border border-slate-200 p-4 sm:p-5 space-y-3"
+                    >
+                      <div className="space-y-2.5">
+                        {combinedMyStudentOrders.map((order) => {
+                          const lineTotal = Math.round(order.quantity * order.unitPrice * 100) / 100;
+                          const isDraftItem = draftOrderIdsSet.has(order.id);
+                          return (
+                            <div
+                              key={order.id}
+                              className="flex items-center justify-between gap-3 text-xs sm:text-sm"
                             >
-                              {isDraftItem ? 'مسودة — لم يُرسل' : 'تم الإرسال ✓'}
-                            </span>
-                            <span className="text-xs text-slate-400" aria-hidden="true">
-                              ·
-                            </span>
-                            <span className="text-xs font-bold text-slate-700 font-mono tabular-nums">
-                              سعر {order.unitPrice} ج.م
-                            </span>
-                            <span className="text-xs text-slate-400" aria-hidden="true">
-                              ·
-                            </span>
-                            <span className="font-mono tabular-nums font-bold text-slate-900">
-                              العدد: {order.quantity} ({lineTotal} ج.م)
-                            </span>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              aria-label={`زيادة كمية ${order.itemName}`}
-                              disabled={!isModificationAllowed}
-                              onClick={() => handleUpdateOrderQuantity(order.id, order.quantity + 1)}
-                              className="min-w-[38px] min-h-[38px] px-2.5 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
-                            >
-                              +1
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`تقليل كمية ${order.itemName}`}
-                              onClick={() => {
-                                if (order.quantity > 1) {
-                                  handleUpdateOrderQuantity(order.id, order.quantity - 1);
-                                }
-                              }}
-                              disabled={!isModificationAllowed || order.quantity <= 1}
-                              className="min-w-[38px] min-h-[38px] px-2.5 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
-                            >
-                              −1
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`حذف طلب ${order.itemName}`}
-                              disabled={!isModificationAllowed}
-                              onClick={() => handleDeleteOrder(order.id)}
-                              className="min-h-[38px] px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                            >
-                              حذف
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Unified Payment & Prepared Money Section Once After Ordering Everything */}
-                  <div className="p-4 sm:p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                      <div className="p-3 rounded-xl bg-white border border-slate-200">
-                        <div className="text-[11px] text-slate-500">حساب الطلبات</div>
-                        <div className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-slate-900 mt-0.5">
-                          {myItemsSubtotal}{' '}
-                          <span className="text-xs font-normal text-slate-500">ج.م</span>
-                        </div>
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="font-bold text-slate-900 truncate">
+                                  {order.itemName} <span className="font-mono tabular-nums">× {order.quantity}</span>
+                                </span>
+                                {isDraftItem && (
+                                  <span className="text-[11px] font-bold text-amber-700 shrink-0">
+                                    (مسودة)
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-bold font-mono tabular-nums text-slate-900 shrink-0">
+                                {lineTotal} ج.م
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
 
-                      <div className="p-3 rounded-xl bg-white border border-slate-200">
-                        <div className="text-[11px] text-slate-500">فلوس الدليفري</div>
-                        <div className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-amber-800 mt-0.5">
-                          {myEffectiveDeliveryFee}{' '}
-                          <span className="text-xs font-normal text-slate-500">
-                            {isCurrentStudentDeliveryExempt ? 'ج.م (معفي)' : 'ج.م'}
+                      <div className="border-t border-slate-200 pt-3 space-y-2 text-xs sm:text-sm">
+                        <div className="flex items-center justify-between gap-3 text-slate-600">
+                          <span>إجمالي الأصناف</span>
+                          <span className="font-bold font-mono tabular-nums text-slate-900">
+                            {myItemsSubtotal} ج.م
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 text-slate-600">
+                          <span>
+                            {isCurrentStudentDeliveryExempt
+                              ? 'حصة الدليفري (معفي)'
+                              : myEffectiveDeliveryFee === 0
+                                ? 'حصة الدليفري (مقفول)'
+                                : 'حصة الدليفري'}
+                          </span>
+                          <span className="font-bold font-mono tabular-nums text-slate-900">
+                            {myEffectiveDeliveryFee} ج.م
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 pt-1 text-sm sm:text-base font-extrabold">
+                          <span className="text-slate-900">الإجمالي المطلوب منك</span>
+                          <span className="font-mono tabular-nums text-amber-700">
+                            {myTotalRequired} ج.م
                           </span>
                         </div>
                       </div>
 
-                      <div className="p-3 rounded-xl bg-white border border-slate-200">
-                        <div className="text-[11px] text-slate-500">الفلوس المطلوبة منك</div>
-                        <div className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-slate-900 mt-0.5">
-                          {myTotalRequired}{' '}
-                          <span className="text-xs font-normal text-slate-500">ج.م</span>
+                      {(isMyOrdersFullyPaid || (myCurrentPaymentMethod === 'cash' && myChangeDue > 0)) && (
+                        <div className="border-t border-slate-200 pt-2.5 flex items-center justify-between text-xs font-bold">
+                          <span className="text-slate-600">
+                            {isMyOrdersFullyPaid ? 'حالة الدفع' : 'الباقي ليك عند المشرف'}
+                          </span>
+                          <span className={isMyOrdersFullyPaid ? 'text-emerald-700' : 'text-amber-700 font-mono tabular-nums'}>
+                            {isMyOrdersFullyPaid ? 'تم الدفع (خالص)' : `${myChangeDue} ج.م`}
+                          </span>
                         </div>
-                      </div>
-
-                      <div
-                        className={`p-3 rounded-xl border ${
-                          isMyOrdersFullyPaid
-                            ? 'bg-emerald-50/80 border-emerald-200'
-                            : myCurrentPaymentMethod === 'wallet'
-                              ? 'bg-rose-50/80 border-rose-200'
-                              : myChangeDue > 0
-                                ? 'bg-amber-50/80 border-amber-200'
-                                : 'bg-white border-slate-200'
-                        }`}
-                      >
-                        <div
-                          className={`text-[11px] font-medium ${
-                            isMyOrdersFullyPaid
-                              ? 'text-emerald-900'
-                              : myCurrentPaymentMethod === 'wallet'
-                                ? 'text-rose-900'
-                                : myChangeDue > 0
-                                  ? 'text-amber-900'
-                                  : 'text-slate-500'
-                          }`}
-                        >
-                          {isMyOrdersFullyPaid
-                            ? 'حالة الدفع'
-                            : myCurrentPaymentMethod === 'cash' && myChangeDue > 0
-                              ? 'الباقي ليك عند المشرف'
-                              : 'المطلوب دفعه للمشرف'}
-                        </div>
-                        <div className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-slate-900 mt-0.5">
-                          {isMyOrdersFullyPaid ? (
-                            <span className="text-sm font-bold text-emerald-700">تم الدفع (خالص)</span>
-                          ) : myCurrentPaymentMethod === 'wallet' ? (
-                            <span className="text-sm font-bold text-rose-700">
-                              يدفع {myTotalRequired} ج.م
-                            </span>
-                          ) : myChangeDue > 0 ? (
-                            <span className="text-amber-900">
-                              {myChangeDue} <span className="text-xs font-normal text-amber-700">ج.م</span>
-                            </span>
-                          ) : (
-                            <span className="text-sm font-bold text-slate-900">
-                              يدفع {myTotalRequired} ج.م
-                            </span>
-                          )}
-                        </div>
-                      </div>
+                      )}
                     </div>
+                  ) : (
+                    <>
+                      <div className="divide-y divide-slate-100">
+                        {combinedMyStudentOrders.map((order) => {
+                          const lineTotal = Math.round(order.quantity * order.unitPrice * 100) / 100;
+                          const isDraftItem = draftOrderIdsSet.has(order.id);
+                          return (
+                            <div
+                              key={order.id}
+                              className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            >
+                              <div className="flex flex-wrap items-center gap-2 text-sm">
+                                <span className="font-bold text-amber-800 font-mono tabular-nums">
+                                  {order.quantity} × {order.itemName}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
+                                    isDraftItem
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  }`}
+                                >
+                                  {isDraftItem ? 'مسودة — لم يُرسل' : 'تم الإرسال ✓'}
+                                </span>
+                                <span className="text-xs text-slate-400" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="text-xs font-bold text-slate-700 font-mono tabular-nums">
+                                  سعر {order.unitPrice} ج.م
+                                </span>
+                                <span className="text-xs text-slate-400" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="font-mono tabular-nums font-bold text-slate-900">
+                                  العدد: {order.quantity} ({lineTotal} ج.م)
+                                </span>
+                              </div>
 
-                    {!isMyOrdersFullyPaid && (
-                      <>
-                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-2 border-t border-slate-200/80">
-                          <span className="text-xs font-bold text-slate-800">
-                            طريقة الدفع لكل طلباتك:
-                          </span>
-                          <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-200/70 rounded-xl">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setStudentOrderSubmittedMsg(null);
-                                setStudentPaymentMethod('cash');
-                                setStudentPreparedInput(String(myTotalRequired));
-                              }}
-                              className={`min-h-[38px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                                myCurrentPaymentMethod === 'cash'
-                                  ? 'bg-white text-slate-900 shadow-xs'
-                                  : 'text-slate-600 hover:text-slate-900'
-                              }`}
-                            >
-                              دفع كاش (عادي)
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setStudentOrderSubmittedMsg(null);
-                                setStudentPaymentMethod('wallet');
-                                setStudentPreparedInput('0');
-                              }}
-                              className={`min-h-[38px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                                myCurrentPaymentMethod === 'wallet'
-                                  ? 'bg-rose-700 text-white shadow-xs'
-                                  : 'text-slate-600 hover:text-slate-900'
-                              }`}
-                            >
-                              فودافون كاش
-                            </button>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  aria-label={`زيادة كمية ${order.itemName}`}
+                                  disabled={!isModificationAllowed}
+                                  onClick={() => handleUpdateOrderQuantity(order.id, order.quantity + 1)}
+                                  className="min-w-[38px] min-h-[38px] px-2.5 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
+                                >
+                                  +1
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`تقليل كمية ${order.itemName}`}
+                                  onClick={() => {
+                                    if (order.quantity > 1) {
+                                      handleUpdateOrderQuantity(order.id, order.quantity - 1);
+                                    }
+                                  }}
+                                  disabled={!isModificationAllowed || order.quantity <= 1}
+                                  className="min-w-[38px] min-h-[38px] px-2.5 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors cursor-pointer"
+                                >
+                                  −1
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`حذف طلب ${order.itemName}`}
+                                  disabled={!isModificationAllowed}
+                                  onClick={() => handleDeleteOrder(order.id)}
+                                  className="min-h-[38px] px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  حذف
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Unified Payment & Prepared Money Section Once After Ordering Everything */}
+                      <div className="p-4 sm:p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                          <div className="p-3 rounded-xl bg-white border border-slate-200">
+                            <div className="text-[11px] text-slate-500">حساب الطلبات</div>
+                            <div className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-slate-900 mt-0.5">
+                              {myItemsSubtotal}{' '}
+                              <span className="text-xs font-normal text-slate-500">ج.م</span>
+                            </div>
                           </div>
-                        </div>
 
-                        {myCurrentPaymentMethod === 'cash' ? (
-                          <div className="space-y-2 pt-2 border-t border-slate-200/80">
-                            <label
-                              htmlFor="student-total-prepared-cash"
-                              className="block text-xs font-bold text-slate-800"
-                            >
-                              هتجهز كام جنيه كاش للمشرف؟ (لكل طلباتك مع بعض)
-                            </label>
-                            <div className="flex items-center gap-2">
-                              <input
-                                id="student-total-prepared-cash"
-                                type="text"
-                                inputMode="decimal"
-                                dir="ltr"
-                                placeholder="اكتب المبلغ..."
-                                value={studentPreparedInput}
-                                onChange={(e) => {
-                                  const raw = toEnglishDigits(e.target.value).replace(/[^0-9.]/g, '');
-                                  setStudentPreparedInput(raw);
-                                  setStudentOrderSubmittedMsg(null);
-                                }}
-                                onBlur={() => {
-                                  const num = Number(toEnglishDigits(studentPreparedInput));
-                                  const validCash =
-                                    Number.isFinite(num) && num >= myTotalRequired
-                                      ? num
-                                      : myTotalRequired;
-                                  setStudentPreparedInput(String(validCash));
-                                }}
-                                className="w-full h-11 px-3.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-                              />
-                              <span className="text-xs font-bold text-slate-600 shrink-0">
-                                ج.م
+                          <div className="p-3 rounded-xl bg-white border border-slate-200">
+                            <div className="text-[11px] text-slate-500">فلوس الدليفري</div>
+                            <div className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-amber-800 mt-0.5">
+                              {myEffectiveDeliveryFee}{' '}
+                              <span className="text-xs font-normal text-slate-500">
+                                {isCurrentStudentDeliveryExempt ? 'ج.م (معفي)' : 'ج.م'}
                               </span>
                             </div>
                           </div>
-                        ) : (
-                          <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
-                            <span className="text-slate-600 font-medium">
-                              المطلوب تحويله فودافون كاش للمشرف عن كل طلباتك:
-                            </span>
-                            <span className="font-bold font-mono tabular-nums text-rose-700">
-                              {myTotalRequired} ج.م
-                            </span>
-                          </div>
-                        )}
 
-                        {studentOrderSubmittedMsg && (
+                          <div className="p-3 rounded-xl bg-white border border-slate-200">
+                            <div className="text-[11px] text-slate-500">الفلوس المطلوبة منك</div>
+                            <div className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-slate-900 mt-0.5">
+                              {myTotalRequired}{' '}
+                              <span className="text-xs font-normal text-slate-500">ج.م</span>
+                            </div>
+                          </div>
+
                           <div
-                            role="status"
-                            className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 text-center"
-                          >
-                            {studentOrderSubmittedMsg}
-                          </div>
-                        )}
-
-                        <div className="pt-1 flex justify-center">
-                          <button
-                            id="submit-student-orders-btn"
-                            type="button"
-                            disabled={isSubmittingToSupervisor || isOrdersLocked || !isModificationAllowed}
-                            onClick={handleSubmitStudentOrdersToSupervisor}
-                            className={`w-full h-12 rounded-xl active:scale-[0.99] font-bold text-sm sm:text-base flex items-center justify-center gap-2 transition-all shadow-md cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                              myDraftOrders.length > 0
-                                ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                                : 'bg-slate-900 hover:bg-slate-800 text-white'
+                            className={`p-3 rounded-xl border ${
+                              isMyOrdersFullyPaid
+                                ? 'bg-emerald-50/80 border-emerald-200'
+                                : myCurrentPaymentMethod === 'wallet'
+                                  ? 'bg-rose-50/80 border-rose-200'
+                                  : myChangeDue > 0
+                                    ? 'bg-amber-50/80 border-amber-200'
+                                    : 'bg-white border-slate-200'
                             }`}
                           >
-                            <span>
-                              {isSubmittingToSupervisor
-                                ? 'جاري الإرسال للمشرف...'
-                                : myDraftOrders.length > 0
-                                  ? `إرسال الطلب للمشرف الآن (${myTotalRequired} ج.م${
-                                      myEffectiveDeliveryFee > 0
-                                        ? ` شاملة ${myEffectiveDeliveryFee} ج.م دليفري`
-                                        : ''
-                                    })`
-                                  : `تحديث وإرسال الطلب للمشرف (${myTotalRequired} ج.م${
-                                      myEffectiveDeliveryFee > 0
-                                        ? ` شاملة ${myEffectiveDeliveryFee} ج.م دليفري`
-                                        : ''
-                                    })`}
-                            </span>
+                            <div
+                              className={`text-[11px] font-medium ${
+                                isMyOrdersFullyPaid
+                                  ? 'text-emerald-900'
+                                  : myCurrentPaymentMethod === 'wallet'
+                                    ? 'text-rose-900'
+                                    : myChangeDue > 0
+                                      ? 'text-amber-900'
+                                      : 'text-slate-500'
+                              }`}
+                            >
+                              {isMyOrdersFullyPaid
+                                ? 'حالة الدفع'
+                                : myCurrentPaymentMethod === 'cash' && myChangeDue > 0
+                                  ? 'الباقي ليك عند المشرف'
+                                  : 'المطلوب دفعه للمشرف'}
+                            </div>
+                            <div className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-slate-900 mt-0.5">
+                              {isMyOrdersFullyPaid ? (
+                                <span className="text-sm font-bold text-emerald-700">تم الدفع (خالص)</span>
+                              ) : myCurrentPaymentMethod === 'wallet' ? (
+                                <span className="text-sm font-bold text-rose-700">
+                                  يدفع {myTotalRequired} ج.م
+                                </span>
+                              ) : myChangeDue > 0 ? (
+                                <span className="text-amber-900">
+                                  {myChangeDue} <span className="text-xs font-normal text-amber-700">ج.م</span>
+                                </span>
+                              ) : (
+                                <span className="text-sm font-bold text-slate-900">
+                                  يدفع {myTotalRequired} ج.م
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {!isMyOrdersFullyPaid && (
+                    <div className="p-4 sm:p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-800">
+                          طريقة الدفع لكل طلباتك:
+                        </span>
+                        <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-200/70 rounded-xl">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setStudentOrderSubmittedMsg(null);
+                              setStudentPaymentMethod('cash');
+                              setStudentPreparedInput(String(myTotalRequired));
+                            }}
+                            className={`min-h-[38px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                              myCurrentPaymentMethod === 'cash'
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            دفع كاش (عادي)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setStudentOrderSubmittedMsg(null);
+                              setStudentPaymentMethod('wallet');
+                              setStudentPreparedInput('0');
+                            }}
+                            className={`min-h-[38px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                              myCurrentPaymentMethod === 'wallet'
+                                ? 'bg-rose-700 text-white shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            فودافون كاش
                           </button>
                         </div>
-                      </>
-                    )}
-                  </div>
+                      </div>
+
+                      {myCurrentPaymentMethod === 'cash' ? (
+                        <div className="space-y-2 pt-2 border-t border-slate-200/80">
+                          <label
+                            htmlFor="student-total-prepared-cash"
+                            className="block text-xs font-bold text-slate-800"
+                          >
+                            هتجهز كام جنيه كاش للمشرف؟ (لكل طلباتك مع بعض)
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              id="student-total-prepared-cash"
+                              type="text"
+                              inputMode="decimal"
+                              dir="ltr"
+                              placeholder="اكتب المبلغ..."
+                              value={studentPreparedInput}
+                              onChange={(e) => {
+                                const raw = toEnglishDigits(e.target.value).replace(/[^0-9.]/g, '');
+                                setStudentPreparedInput(raw);
+                                setStudentOrderSubmittedMsg(null);
+                              }}
+                              onBlur={() => {
+                                const num = Number(toEnglishDigits(studentPreparedInput));
+                                const validCash =
+                                  Number.isFinite(num) && num >= myTotalRequired
+                                    ? num
+                                    : myTotalRequired;
+                                setStudentPreparedInput(String(validCash));
+                              }}
+                              className="w-full h-11 px-3.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+                            />
+                            <span className="text-xs font-bold text-slate-600 shrink-0">
+                              ج.م
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-600 font-medium">
+                            المطلوب تحويله فودافون كاش للمشرف عن كل طلباتك:
+                          </span>
+                          <span className="font-bold font-mono tabular-nums text-rose-700">
+                            {myTotalRequired} ج.م
+                          </span>
+                        </div>
+                      )}
+
+                      {studentOrderSubmittedMsg && (
+                        <div
+                          role="status"
+                          className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 text-center"
+                        >
+                          {studentOrderSubmittedMsg}
+                        </div>
+                      )}
+
+                      <div className="pt-1 flex justify-center">
+                        <button
+                          id="submit-student-orders-btn"
+                          type="button"
+                          disabled={isSubmittingToSupervisor || isOrdersLocked || !isModificationAllowed}
+                          onClick={handleSubmitStudentOrdersToSupervisor}
+                          className={`w-full h-12 rounded-xl active:scale-[0.99] font-bold text-sm sm:text-base flex items-center justify-center gap-2 transition-all shadow-md cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                            myDraftOrders.length > 0
+                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                              : 'bg-slate-900 hover:bg-slate-800 text-white'
+                          }`}
+                        >
+                          <span>
+                            {isSubmittingToSupervisor
+                              ? 'جاري الإرسال للمشرف...'
+                              : myDraftOrders.length > 0
+                                ? `إرسال الطلب للمشرف الآن (${myTotalRequired} ج.م${
+                                    myEffectiveDeliveryFee > 0
+                                      ? ` شاملة ${myEffectiveDeliveryFee} ج.م دليفري`
+                                      : ''
+                                  })`
+                                : `تحديث وإرسال الطلب للمشرف (${myTotalRequired} ج.م${
+                                    myEffectiveDeliveryFee > 0
+                                      ? ` شاملة ${myEffectiveDeliveryFee} ج.م دليفري`
+                                      : ''
+                                  })`}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
             </section>
           </div>
         )}
 
-        {/* EDITION 2: SUPERVISOR EDITION PASSCODE GATE (0902) */}
-        {!showEntryScreen && edition === 'master' && !isMasterUnlocked && (
-          <div id="master-passcode-gate" className="max-w-md mx-auto mt-4">
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
-              <form onSubmit={handleUnlockMaster} className="space-y-3" noValidate>
-                <div>
-                  <label
-                    htmlFor="master-passcode-input"
-                    className="block text-xs font-semibold text-slate-700 mb-1.5"
-                  >
-                    باسورد المشرف
-                  </label>
-                  <input
-                    id="master-passcode-input"
-                    type="password"
-                    inputMode="numeric"
-                    dir="ltr"
-                    placeholder="اكتب الباسورد..."
-                    value={passcodeInput}
-                    onChange={(e) => {
-                      const engDigits = toEnglishDigits(e.target.value).replace(/[^0-9]/g, '');
-                      setPasscodeInput(engDigits);
-                      setPasscodeError(null);
-                    }}
-                    className="w-full h-11 px-3.5 text-center font-mono tabular-nums text-base bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-                  />
+            {/* EDITION 2: SUPERVISOR EDITION AUTHENTICATION GATE */}
+            {edition === 'master' && !isMasterUnlocked && (
+              <div id="master-passcode-gate" className="max-w-md mx-auto mt-4">
+                <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+                  <form onSubmit={handleUnlockMaster} className="space-y-3" noValidate>
+                    <div className="space-y-1">
+                      <h2 className="text-base font-extrabold text-slate-900">
+                        دخول لوحة تحكم المشرف
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        أدخل باسورد المشرف للتحقق والوصول إلى الطلبات وتقفيل الحسابات.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="master-passcode-input"
+                        className="block text-xs font-semibold text-slate-700 mb-1.5"
+                      >
+                        باسورد المشرف
+                      </label>
+                      <input
+                        id="master-passcode-input"
+                        type="password"
+                        autoComplete="current-password"
+                        dir="ltr"
+                        placeholder="اكتب باسورد المشرف..."
+                        value={passcodeInput}
+                        onChange={(e) => {
+                          setPasscodeInput(toEnglishDigits(e.target.value));
+                          setPasscodeError(null);
+                        }}
+                        className="w-full h-11 px-3.5 text-center font-mono text-base bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+                      />
+                    </div>
+
+                    {passcodeError && (
+                      <div
+                        role="alert"
+                        className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800"
+                      >
+                        {passcodeError}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="submit"
+                        disabled={isSupervisorAuthLoading}
+                        className="flex-1 min-h-[44px] px-4 py-2.5 text-sm font-bold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {isSupervisorAuthLoading ? 'جاري التحقق...' : 'دخول نسخة المشرف'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPasscodeInput('');
+                          setPasscodeError(null);
+                          setEdition('student');
+                          setShowEntryScreen(true);
+                        }}
+                        className="min-h-[44px] px-4 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        رجوع لشاشة الدخول
+                      </button>
+                    </div>
+                  </form>
                 </div>
+              </div>
+            )}
 
-                {passcodeError && (
-                  <div
-                    role="alert"
-                    className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800"
-                  >
-                    {passcodeError}
-                  </div>
-                )}
+            {/* EDITION 2: MASTER EDITION UNLOCKED */}
+            {edition === 'master' && isMasterUnlocked && (
+              <div id="master-edition" className="space-y-5">
+                <MasterAggregatedView
+                  aggregatedItems={aggregatedItems}
+                  onToggleGroupPurchased={handleToggleGroupPurchased}
+                />
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="submit"
-                    className="flex-1 min-h-[44px] px-4 py-2.5 text-sm font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    دخول نسخة المشرف
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPasscodeInput('');
-                      setPasscodeError(null);
-                      setEdition('student');
-                      setShowEntryScreen(true);
-                    }}
-                    className="min-h-[44px] px-4 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    رجوع لشاشة الدخول
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
+                <CashSettlementView
+                  roommateSummaries={roommateSummaries}
+                  onMarkRoommatePaid={handleMarkRoommatePaid}
+                  onReturnRoommateChange={handleReturnRoommateChange}
+                  onUpdateRoommateChange={handleUpdateRoommateChange}
+                  onEditRoommateOrders={handleSupervisorEditStudentOrders}
+                  isSyrianMenuEnabled={isSyrianMenuEnabled}
+                  onDeleteOrder={handleDeleteOrder}
+                />
 
-        {/* EDITION 2: MASTER EDITION UNLOCKED (بعد إدخال الباسورد 0902) */}
-        {!showEntryScreen && edition === 'master' && isMasterUnlocked && (
-          <div id="master-edition" className="space-y-5">
-            <MasterAggregatedView
-              aggregatedItems={aggregatedItems}
-              onToggleGroupPurchased={handleToggleGroupPurchased}
-            />
-
-            <CashSettlementView
-              roommateSummaries={roommateSummaries}
-              onMarkRoommatePaid={handleMarkRoommatePaid}
-              onReturnRoommateChange={handleReturnRoommateChange}
-              onUpdateRoommateChange={handleUpdateRoommateChange}
-              onEditRoommateOrders={handleSupervisorEditStudentOrders}
-              isSyrianMenuEnabled={isSyrianMenuEnabled}
-              onDeleteOrder={handleDeleteOrder}
-            />
-
-            <StudentDeliveryView
-              roommateSummaries={roommateSummaries}
-              onToggleRoommateDelivered={handleToggleRoommateDelivered}
-            />
+                <StudentDeliveryView
+                  roommateSummaries={roommateSummaries}
+                  onToggleRoommateDelivered={handleToggleRoommateDelivered}
+                />
+              </div>
+            )}
           </div>
         )}
       </main>

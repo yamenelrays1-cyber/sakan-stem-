@@ -285,11 +285,19 @@ interface EntryScreenProps {
   initialEmail?: string;
   onSaveStudentProfileAndEnter: (name: string, room: DormRoom, email: string) => void;
   onEnterEdition: (edition: AppEdition) => void;
+  onOpenInstallModal?: () => void;
+  isInstalled?: boolean;
+  theme?: 'dark' | 'light';
+  onToggleTheme?: () => void;
 }
 
 export const EntryScreen: React.FC<EntryScreenProps> = ({
   onSaveStudentProfileAndEnter,
   onEnterEdition,
+  onOpenInstallModal,
+  isInstalled = false,
+  theme = 'dark',
+  onToggleTheme,
 }) => {
   const [step, setStep] = useState<AuthViewStep>('login');
 
@@ -743,143 +751,188 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
     { id: 11, left: '92%', top: '49%', size: 3, delay: 0.8, duration: 5.6 },
   ];
 
+  const isDark = theme !== 'light';
   const isLitAndRaised = isLampOn || step === 'otp-signup' || step === 'otp-reset' || step === 'reset-password';
   const isOtpStep = step === 'otp-signup' || step === 'otp-reset';
 
   return (
     <div
       id="entry-screen"
-      className="fixed inset-0 z-50 overflow-y-auto px-4 py-8 flex flex-col items-center justify-center transition-colors duration-700"
+      dir="rtl"
+      className={`fixed inset-0 z-40 overflow-y-auto flex flex-col justify-between transition-colors duration-500 ${
+        isDark ? 'text-white' : 'bg-slate-50 text-slate-900'
+      }`}
       style={{
-        backgroundColor: isLitAndRaised ? '#09090b' : '#030407',
+        backgroundColor: isDark ? '#09090b' : '#f8fafc',
       }}
     >
-      {/* Warm Golden Radial Glow Behind Lamp & Card */}
+      {/* Subtle Top Warm Ambient Glow + Floating Golden Dust Particles When Lamp Is ON */}
       <div
         aria-hidden="true"
-        className="pointer-events-none fixed inset-0 transition-opacity duration-700"
+        className="pointer-events-none fixed inset-0 overflow-hidden transition-opacity duration-500"
         style={{
-          opacity: isLitAndRaised ? 1 : 0,
-          background:
-            'radial-gradient(circle at 50% 24%, rgba(250, 204, 21, 0.35) 0%, rgba(234, 179, 8, 0.14) 26%, rgba(9, 9, 11, 0) 62%), radial-gradient(ellipse at 50% 96%, rgba(234, 179, 8, 0.12) 0%, rgba(9, 9, 11, 0) 60%)',
+          opacity: isLitAndRaised ? (isDark ? 1 : 0.45) : (isDark ? 0.5 : 0.15),
+          background: isDark
+            ? isLitAndRaised
+              ? 'radial-gradient(ellipse 65% 40% at 50% 0%, rgba(217, 158, 38, 0.26) 0%, rgba(9, 9, 11, 0) 72%), radial-gradient(circle at 50% 42%, rgba(250, 204, 21, 0.22) 0%, rgba(9, 9, 11, 0) 60%)'
+              : 'radial-gradient(ellipse 55% 28% at 50% 0%, rgba(255, 255, 255, 0.04) 0%, rgba(9, 9, 11, 0) 70%)'
+            : isLitAndRaised
+              ? 'radial-gradient(ellipse 65% 35% at 50% 0%, rgba(245, 158, 11, 0.16) 0%, rgba(248, 250, 252, 0) 70%)'
+              : 'none',
         }}
       />
 
-      {/* Floating Golden Dust Particles */}
-      <div
-        aria-hidden="true"
-        className={`pointer-events-none fixed inset-0 transition-opacity duration-700 ${
-          isLitAndRaised ? 'opacity-100' : 'opacity-0'
-        }`}
-      >
-        {particles.map((p) => (
-          <motion.span
-            key={p.id}
-            animate={{
-              y: [0, -14, 0],
-              opacity: isLitAndRaised ? [0.4, 0.95, 0.4] : 0,
-            }}
-            transition={{
-              duration: p.duration,
-              delay: p.delay,
-              repeat: Infinity,
-              ease: 'easeInOut',
-            }}
-            style={{
-              left: p.left,
-              top: p.top,
-              width: p.size,
-              height: p.size,
-            }}
-            className="absolute rounded-full bg-[#fde047] shadow-[0_0_8px_#facc15]"
+      {isLitAndRaised && isDark && (
+        <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
+          {particles.map((p) => (
+            <motion.span
+              key={p.id}
+              animate={{
+                y: [0, -22, 0],
+                x: [0, 7, -5, 0],
+                opacity: [0.25, 0.85, 0.25],
+              }}
+              transition={{
+                duration: p.duration,
+                delay: p.delay,
+                repeat: Infinity,
+                ease: 'easeInOut',
+              }}
+              style={{
+                left: p.left,
+                top: p.top,
+                width: p.size,
+                height: p.size,
+              }}
+              className="absolute rounded-full bg-amber-300 shadow-[0_0_10px_#facc15]"
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Minimal Top Navigation Strip */}
+      <div className="relative z-10 w-full max-w-6xl mx-auto px-4 sm:px-8 pt-4 pb-2 flex items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-2.5">
+          <img
+            src="/assets/aistudio/image_ed84b54b.png"
+            alt="أيقونة طلبات السكن"
+            referrerPolicy="no-referrer"
+            className="w-7 h-7 rounded-lg object-cover border border-amber-400/30 shrink-0"
           />
-        ))}
+          <span className={`text-sm sm:text-base font-extrabold tracking-tight ${isDark ? 'text-white' : 'text-slate-900'}`}>
+            طلبات السكن
+          </span>
+        </div>
+
+        {onToggleTheme && (
+          <button
+            id="entry-theme-toggle-btn"
+            type="button"
+            onClick={onToggleTheme}
+            aria-label={isDark ? 'تفعيل الوضع الفاتح' : 'تفعيل الوضع الداكن'}
+            title={isDark ? 'تغيير للوضع الفاتح' : 'تغيير للوضع الداكن'}
+            className={`w-10 h-10 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
+              isDark
+                ? 'bg-white/5 border-white/15 text-amber-300 hover:bg-white/10'
+                : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
+            }`}
+          >
+            {isDark ? (
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            ) : (
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" fill="currentColor" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+            )}
+          </button>
+        )}
       </div>
 
-      {/* Unified Animated Container */}
-      <div className="relative z-10 w-full max-w-[390px] flex flex-col items-center">
-        {/* Persistent Animated Lamp */}
-        <motion.div
-          animate={{
-            y: isLitAndRaised ? 0 : 135,
-            scale: isLitAndRaised ? 1 : 1.05,
-          }}
-          transition={{
-            type: 'spring',
-            stiffness: 105,
-            damping: 16,
-            mass: 0.9,
-          }}
-          className="flex flex-col items-center"
-        >
+      {/* Center Stage: Arabic Title + Lamp Spotlight + Auth Card / Prompt */}
+      <div className="relative z-10 w-full max-w-xl mx-auto px-4 py-4 sm:py-6 flex-1 flex flex-col items-center justify-center">
+        {/* Hero Header */}
+        <div className="text-center space-y-2 mb-4 sm:mb-6">
+          <p
+            dir="ltr"
+            className={`text-[11px] font-bold tracking-[0.22em] uppercase font-mono ${
+              isDark ? 'text-amber-400/90' : 'text-amber-700'
+            }`}
+          >
+            STEM EL ARISH
+          </p>
+          <h1
+            className={`text-4xl sm:text-5xl font-extrabold tracking-tight ${
+              isDark ? 'text-white' : 'text-slate-900'
+            }`}
+          >
+            طلبات السكن
+          </h1>
+        </div>
+
+        {/* Original Oldest Hanging Magic Lamp Trigger (Dark Slate when OFF, Glowing Golden when Clicked) */}
+        <div className="relative flex flex-col items-center">
           <motion.button
+            id="entry-lamp-toggle-btn"
             type="button"
             onClick={handleToggleLamp}
             aria-pressed={isLitAndRaised}
-            aria-label={isLitAndRaised ? 'Turn lamp off' : 'Turn lamp on'}
+            aria-label={isLitAndRaised ? 'إخفاء نافذة تسجيل الدخول' : 'للدخول أو إنشاء حساب'}
             animate={
               isSwinging
-                ? { rotate: [0, -13, 11, -7, 4, 0] }
+                ? { rotate: [0, -14, 12, -8, 5, 0] }
                 : { rotate: 0 }
             }
             transition={{ duration: 0.65, ease: 'easeInOut' }}
             style={{ transformOrigin: 'top center' }}
-            className="relative flex flex-col items-center focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded-2xl px-4 py-1 cursor-pointer group"
+            className="relative flex flex-col items-center focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded-2xl px-6 py-2 cursor-pointer group"
           >
             {/* Hanging Cord */}
-            <motion.span
-              animate={{
-                height: isLitAndRaised ? 18 : 56,
-                backgroundColor: isLitAndRaised ? '#fde047' : '#334155',
-              }}
-              transition={{ duration: 0.55, ease: 'easeInOut' }}
-              className="w-0.5 block rounded-full"
+            <span
+              className={`w-0.5 h-7 block rounded-full transition-colors duration-500 ${
+                isLitAndRaised
+                  ? 'bg-amber-300/80'
+                  : isDark
+                    ? 'bg-slate-600'
+                    : 'bg-slate-400'
+              }`}
             />
 
-            {/* Soft radial golden glow behind the lamp when ON */}
-            <motion.span
-              aria-hidden="true"
-              animate={{
-                opacity: isLitAndRaised ? 1 : 0,
-                scale: isLitAndRaised ? 1.15 : 0.6,
-              }}
-              transition={{ duration: 0.55 }}
-              className="pointer-events-none absolute -inset-6 rounded-full"
-              style={{
-                background:
-                  'radial-gradient(circle, rgba(253, 224, 71, 0.55) 0%, rgba(250, 204, 21, 0.18) 50%, transparent 75%)',
-                filter: 'blur(10px)',
-              }}
-            />
-
-            {/* Stylized Hanging Lamp SVG */}
+            {/* Stylized Trapezoid Shade & Round Bulb Magic Lamp SVG */}
             <svg
-              width="76"
-              height="54"
+              width="86"
+              height="65"
               viewBox="0 0 58 44"
-              className="relative overflow-visible"
+              className="relative z-10 overflow-visible"
               aria-hidden="true"
             >
+              {/* Warm Cone Glow Under Lamp (only when ON) */}
               {isLitAndRaised && (
                 <ellipse
                   cx="29"
                   cy="34"
                   rx="24"
                   ry="10"
-                  fill="rgba(250, 204, 21, 0.42)"
+                  fill="rgba(250, 204, 21, 0.35)"
                   style={{ filter: 'blur(6px)' }}
                 />
               )}
+
+              {/* Bulb */}
               <circle
                 cx="29"
                 cy="28"
                 r="7"
                 fill={isLitAndRaised ? '#fef08a' : '#334155'}
                 style={{
-                  filter: isLitAndRaised ? 'drop-shadow(0 0 14px #facc15)' : 'none',
-                  transition: 'all 0.55s ease',
+                  filter: isLitAndRaised ? 'drop-shadow(0 0 12px #facc15)' : 'none',
+                  transition: 'all 0.5s ease',
                 }}
               />
+
+              {/* Lamp Cap */}
               <rect
                 x="23"
                 y="2"
@@ -887,66 +940,51 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                 height="5"
                 rx="2"
                 fill={isLitAndRaised ? '#f59e0b' : '#475569'}
-                style={{ transition: 'all 0.55s ease' }}
               />
+
+              {/* Trapezoid / Dome Lamp Shade */}
               <path
                 d="M19 7H39L49 26C49.6 27.2 48.7 28.5 47.4 28.5H10.6C9.3 28.5 8.4 27.2 9 26L19 7Z"
-                fill={isLitAndRaised ? '#fde047' : '#1e293b'}
-                stroke={isLitAndRaised ? '#fef08a' : '#64748b'}
-                strokeWidth="1.8"
+                fill={isLitAndRaised ? '#facc15' : '#1e293b'}
+                stroke={isLitAndRaised ? '#fde047' : '#475569'}
+                strokeWidth="1.6"
                 style={{
                   filter: isLitAndRaised
-                    ? 'drop-shadow(0 0 22px rgba(250, 204, 21, 0.85))'
+                    ? 'drop-shadow(0 0 16px rgba(250, 204, 21, 0.65))'
                     : 'none',
-                  transition: 'all 0.55s ease',
+                  transition: 'all 0.5s ease',
                 }}
               />
             </svg>
+
+            {/* Clean Login Prompt Directly Beneath Lamp When Closed */}
+            {!isLitAndRaised && (
+              <div className="relative z-10 mt-5 text-center">
+                <p
+                  className={`text-sm font-semibold transition-colors group-hover:text-amber-300 ${
+                    isDark ? 'text-slate-300' : 'text-slate-700'
+                  }`}
+                >
+                  للدخول أو إنشاء حساب
+                </p>
+              </div>
+            )}
           </motion.button>
+        </div>
 
-          {/* "talabat el sakan" text below the lamp when OFF */}
-          <motion.p
-            dir="ltr"
-            onClick={handleToggleLamp}
-            animate={{
-              opacity: isLitAndRaised ? 0 : 1,
-              y: isLitAndRaised ? -14 : 0,
-              scale: isLitAndRaised ? 0.9 : 1,
-            }}
-            transition={{ duration: 0.35, ease: 'easeInOut' }}
-            style={{
-              pointerEvents: isLitAndRaised ? 'none' : 'auto',
-              height: isLitAndRaised ? 0 : 'auto',
-              marginTop: isLitAndRaised ? 0 : 14,
-            }}
-            className="text-2xl sm:text-3xl font-black tracking-widest text-slate-300 hover:text-amber-300 transition-colors cursor-pointer select-none overflow-hidden"
-          >
-            talabat el sakan
-          </motion.p>
-        </motion.div>
-
-        {/* Auth Card underneath the lamp */}
-        <motion.div
-          initial={false}
-          animate={{
-            opacity: isLitAndRaised ? 1 : 0,
-            y: isLitAndRaised ? 8 : 55,
-            scale: isLitAndRaised ? 1 : 0.92,
-          }}
-          transition={{
-            type: 'spring',
-            stiffness: 115,
-            damping: 17,
-            delay: isLitAndRaised ? 0.08 : 0,
-          }}
-          style={{
-            pointerEvents: isLitAndRaised ? 'auto' : 'none',
-          }}
-          aria-hidden={!isLitAndRaised}
-          className="w-full flex flex-col items-center"
-        >
-          <AnimatePresence mode="wait">
-            {isOtpStep ? (
+        {/* Collapsible Glass Auth Card When Lamp Is Toggled ON (or during OTP/Reset) */}
+        <AnimatePresence mode="wait">
+          {isLitAndRaised && (
+            <motion.div
+              key="auth-drawer"
+              initial={{ opacity: 0, y: 12, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 8, scale: 0.98 }}
+              transition={{ duration: 0.25 }}
+              className="relative z-10 w-full flex flex-col items-center mt-3"
+            >
+              <AnimatePresence mode="wait">
+                {isOtpStep ? (
               /* OTP VERIFICATION CARD */
               <motion.div
                 key={step}
@@ -1078,9 +1116,9 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                 {step === 'login' && (
                   <div className="space-y-4">
                     <div className="text-center">
-                      <h1 className="text-[22px] font-extrabold text-white tracking-tight">
+                      <h2 className="text-[22px] font-extrabold text-white tracking-tight">
                         تسجيل الدخول
-                      </h1>
+                      </h2>
                     </div>
 
                     {successNotice && (
@@ -1195,9 +1233,9 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                 {step === 'signup' && (
                   <div className="space-y-4">
                     <div className="text-center">
-                      <h1 className="text-[22px] font-extrabold text-white tracking-tight">
+                      <h2 className="text-[22px] font-extrabold text-white tracking-tight">
                         إنشاء حساب جديد
-                      </h1>
+                      </h2>
                     </div>
 
                     <form onSubmit={handleSignUpSubmit} className="space-y-3" autoComplete="off" noValidate>
@@ -1455,21 +1493,87 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                 )}
               </motion.div>
             )}
-          </AnimatePresence>
+            </AnimatePresence>
+          </motion.div>
+        )}
+        </AnimatePresence>
 
-          {/* Subtle Supervisor Edition entry button below the card */}
-          {!isOtpStep && (
+        {/* Quick Secondary Actions: Supervisor Login + PWA Install */}
+        {!isOtpStep && (
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3 w-full">
             <button
+              id="entry-supervisor-btn"
               type="button"
-              tabIndex={isLitAndRaised ? 0 : -1}
               onClick={() => onEnterEdition('master')}
-              className="mt-4 px-4 py-1.5 text-xs font-semibold text-neutral-400 hover:text-[#ffd24c] transition-colors cursor-pointer"
+              className={`min-h-[42px] px-4 py-2 rounded-xl border text-xs font-bold inline-flex items-center gap-2 transition-colors cursor-pointer ${
+                isDark
+                  ? 'border-amber-400/35 bg-amber-500/5 hover:bg-amber-500/15 text-amber-200'
+                  : 'border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900'
+              }`}
             >
-              دخول نسخة المشرف
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+              <span>دخول نسخة المشرف</span>
             </button>
-          )}
-        </motion.div>
+
+            {!isInstalled && onOpenInstallModal && (
+              <button
+                id="entry-install-pwa-btn"
+                type="button"
+                onClick={onOpenInstallModal}
+                className={`min-h-[42px] px-4 py-2 rounded-xl border text-xs font-bold inline-flex items-center gap-2 transition-colors cursor-pointer ${
+                  isDark
+                    ? 'border-white/15 bg-white/5 hover:bg-white/10 text-slate-200'
+                    : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-800'
+                }`}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span>تثبيت التطبيق على الموبايل</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Anchored Footer Credit Visible Directly on First Screen */}
+      <footer
+        aria-label="تذييل شاشة الدخول — STEM EL ARISH"
+        className={`relative z-10 w-full border-t px-4 sm:px-8 py-3.5 ${
+          isDark ? 'border-white/10 bg-black/30' : 'border-slate-200 bg-white/80'
+        }`}
+      >
+        <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/stem-el-arish-logo.svg"
+              alt="شعار STEM EL ARISH"
+              referrerPolicy="no-referrer"
+              className="w-9 h-9 rounded-lg bg-white p-0.5 object-contain border border-slate-200 shrink-0"
+            />
+            <div className="leading-tight">
+              <p className={`text-xs font-bold ${isDark ? 'text-slate-200' : 'text-slate-800'}`}>
+                مصمم المشروع:{' '}
+                <span className={isDark ? 'text-amber-300 font-extrabold' : 'text-amber-800 font-extrabold'}>
+                  يامن الريس
+                </span>
+              </p>
+              <p dir="ltr" className="text-[11px] font-mono tracking-wider text-slate-400">
+                STEM EL ARISH
+              </p>
+            </div>
+          </div>
+
+          <p className="text-xs text-slate-400">
+            لسه تحت التطوير، والتحديثات بتوصلك تلقائي
+          </p>
+        </div>
+      </footer>
     </div>
   );
 };

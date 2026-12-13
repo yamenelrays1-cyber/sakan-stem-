@@ -989,7 +989,7 @@ export const AnimatedLogoutButton: React.FC<{
       aria-label={labelText}
       className={`group relative ${
         compact
-          ? 'min-w-[136px] sm:min-w-[152px] h-[40px] px-3.5 rounded-xl text-xs gap-2.5'
+          ? 'min-w-[136px] h-[40px] px-3.5 rounded-xl text-xs gap-2.5'
           : 'min-w-[196px] h-[56px] px-5 rounded-2xl text-sm gap-4'
       } font-bold inline-flex items-center justify-between cursor-pointer transition-all duration-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#b5ed63] focus-visible:ring-offset-2 ${
         variant === 'dark'

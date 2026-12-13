@@ -57,12 +57,12 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
   return (
     <section
       aria-label="ملخص حساب الأوردر للمشرف"
-      className="bg-white border-b border-slate-200 px-4 sm:px-8 py-3.5 sm:py-5"
+      className="bg-white border-b border-slate-200 px-4 sm:px-8 py-5"
     >
-      <div className="max-w-5xl mx-auto space-y-3.5">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div className="max-w-5xl mx-auto space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-lg sm:text-2xl font-bold text-slate-900">
+            <h1 className="text-xl font-bold text-slate-900">
               نسخة المشرف — الطلبات والحساب
             </h1>
           </div>
@@ -72,24 +72,43 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
             <button
               type="button"
               onClick={onToggleOrdersLock}
-              className={`min-h-[38px] px-3.5 py-1.5 text-xs font-extrabold rounded-xl transition-all whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-2 border ${
+              className={`min-h-[38px] px-2.5 sm:px-3 py-1.5 text-xs font-extrabold rounded-xl transition-all cursor-pointer inline-flex items-center justify-center gap-1.5 border whitespace-nowrap ${
                 !isOrdersLocked
                   ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500 shadow-xs'
                   : 'bg-rose-600 hover:bg-rose-500 text-white border-rose-500 shadow-xs'
               }`}
             >
               <span
-                className={`w-2.5 h-2.5 rounded-full ${
-                  !isOrdersLocked ? 'bg-white animate-pulse' : 'bg-rose-200'
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  !isOrdersLocked ? 'bg-white' : 'bg-rose-200'
                 }`}
               />
               <span>{!isOrdersLocked ? 'الطلبات مفتوحة' : 'الطلبات مقفولة'}</span>
             </button>
 
+            {/* سندوتشات سوري: ينور أخضر لما يتفعل */}
+            <button
+              id="supervisor-syrian-menu-toggle-btn"
+              type="button"
+              onClick={onToggleSyrianMenu}
+              className={`min-h-[38px] px-2.5 sm:px-3 py-1.5 text-xs font-extrabold rounded-xl transition-all cursor-pointer inline-flex items-center justify-center gap-1.5 border whitespace-nowrap ${
+                isSyrianMenuEnabled
+                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500 shadow-xs'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  isSyrianMenuEnabled ? 'bg-white' : 'bg-slate-500'
+                }`}
+              />
+              <span>🌯 سندوتشات سوري</span>
+            </button>
+
             {/* الدليفري + تحديد السعر + خانة فلوس الدليفري المتجمعة تحته */}
             <div className="flex flex-col items-stretch gap-1">
               <div
-                className={`min-h-[38px] p-1 rounded-xl border inline-flex items-center gap-1.5 transition-all ${
+                className={`min-h-[38px] p-1 rounded-xl border flex items-center gap-1.5 transition-all ${
                   isDeliveryEnabled
                     ? 'bg-emerald-600 border-emerald-500 text-white shadow-xs'
                     : 'bg-slate-800 border-slate-700 text-slate-300'
@@ -99,16 +118,16 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
                   id="supervisor-delivery-toggle-btn"
                   type="button"
                   onClick={handleToggleDelivery}
-                  className="px-2.5 py-1 text-xs font-extrabold rounded-lg transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
+                  className="px-2 py-1 text-xs font-extrabold rounded-lg transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5"
                 >
                   <span
-                    className={`w-2.5 h-2.5 rounded-full ${
-                      isDeliveryEnabled ? 'bg-white animate-pulse' : 'bg-slate-500'
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      isDeliveryEnabled ? 'bg-white' : 'bg-slate-500'
                     }`}
                   />
                   <span>🛵 الدليفري</span>
                 </button>
-                <div className="flex items-center gap-1 pr-1 border-r border-white/20">
+                <div className="flex items-center gap-1 pr-2 border-r border-white/20">
                   <input
                     id="supervisor-delivery-fee-input"
                     type="number"
@@ -126,7 +145,7 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
                       setFeeInput(String(valid));
                       onUpdateDeliverySettings(isDeliveryEnabled, valid);
                     }}
-                    className={`w-14 h-7 px-1.5 text-center font-mono tabular-nums text-xs font-extrabold rounded-lg focus:outline-none ${
+                    className={`w-12 sm:w-14 h-7 px-1 text-center font-mono tabular-nums text-xs font-extrabold rounded-lg focus:outline-none ${
                       isDeliveryEnabled
                         ? 'bg-white text-emerald-950'
                         : 'bg-slate-900 text-slate-200 border border-slate-700'
@@ -138,7 +157,7 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
 
               <div
                 id="supervisor-delivery-collected-box"
-                className="px-2.5 py-1 rounded-lg bg-amber-50/80 border border-amber-200/80 text-[11px] font-bold text-amber-900 flex items-center justify-between gap-2 whitespace-nowrap"
+                className="px-2.5 py-1 rounded-lg bg-amber-50/80 border border-amber-200/80 text-[11px] font-bold text-amber-900 flex flex-wrap items-center justify-between gap-1"
               >
                 <span>فلوس الدليفري المتجمعة:</span>
                 <span className="font-mono tabular-nums font-extrabold">
@@ -154,29 +173,10 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
               </div>
             </div>
 
-            {/* سندوتشات سوري: ينور أخضر لما يتفعل */}
-            <button
-              id="supervisor-syrian-menu-toggle-btn"
-              type="button"
-              onClick={onToggleSyrianMenu}
-              className={`min-h-[38px] px-3.5 py-1.5 text-xs font-extrabold rounded-xl transition-all whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-2 border ${
-                isSyrianMenuEnabled
-                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500 shadow-xs'
-                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
-              }`}
-            >
-              <span
-                className={`w-2.5 h-2.5 rounded-full ${
-                  isSyrianMenuEnabled ? 'bg-white animate-pulse' : 'bg-slate-500'
-                }`}
-              />
-              <span>🌯 سندوتشات سوري</span>
-            </button>
-
             <button
               type="button"
               onClick={onCopyMasterSummary}
-              className="min-h-[38px] px-3.5 py-1.5 text-xs font-extrabold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-h-[38px] px-3 py-1.5 text-xs font-extrabold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-xl transition-colors cursor-pointer inline-flex items-center justify-center whitespace-nowrap"
             >
               {copiedSummaryRecently ? 'تم النسخ ✅' : 'نسخ القائمة'}
             </button>
@@ -185,13 +185,13 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
               <button
                 type="button"
                 onClick={() => setConfirmingClear(true)}
-                className="min-h-[38px] px-3 py-1.5 text-xs font-bold text-rose-300 bg-rose-950/80 border border-rose-500/40 hover:bg-rose-900/80 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[38px] px-3 py-1.5 text-xs font-bold text-rose-300 bg-rose-950/80 border border-rose-500/40 hover:bg-rose-900/80 rounded-xl transition-colors cursor-pointer inline-flex items-center justify-center whitespace-nowrap"
               >
                 مسح الكل
               </button>
             ) : (
-              <div className="flex items-center gap-1.5 bg-rose-950/90 border border-rose-500/50 px-2.5 py-1 rounded-xl">
-                <span className="text-xs font-bold text-rose-200 whitespace-nowrap">
+              <div className="flex items-center justify-center gap-1.5 bg-rose-950/90 border border-rose-500/50 px-2 py-1 rounded-xl">
+                <span className="text-xs font-bold text-rose-200">
                   تأكيد؟
                 </span>
                 <button
@@ -200,14 +200,14 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
                     onClearAllOrders();
                     setConfirmingClear(false);
                   }}
-                  className="min-h-[30px] px-2.5 py-1 text-xs font-bold text-white bg-rose-700 hover:bg-rose-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  className="min-h-[30px] px-2.5 py-1 text-xs font-bold text-white bg-rose-700 hover:bg-rose-800 rounded-lg transition-colors cursor-pointer"
                 >
                   نعم
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmingClear(false)}
-                  className="min-h-[30px] px-2 py-1 text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  className="min-h-[30px] px-2 py-1 text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors cursor-pointer"
                 >
                   إلغاء
                 </button>
@@ -217,45 +217,45 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
         </div>
 
         {/* 6-Column Financial Summary Strip (الكاش + فودافون كاش المستلم + المطلوب تحصيله كاش وفودافون كاش = الإجمالي) */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-2.5 pt-2 border-t border-slate-100">
-          <div className="p-2.5 sm:p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-2 border-t border-slate-100">
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
             <div className="text-[11px] text-slate-500">إجمالي المطلوب كله</div>
-            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+            <div className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5">
               {financials.grandTotal} <span className="text-xs font-normal text-slate-500">ج.م</span>
             </div>
           </div>
 
-          <div className="p-2.5 sm:p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
             <div className="text-[11px] text-slate-500">الكاش المستلم فعلياً</div>
-            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-emerald-700 mt-0.5">
+            <div className="text-lg font-bold font-mono tabular-nums text-emerald-700 mt-0.5">
               {financials.totalCashCollected} <span className="text-xs font-normal text-slate-500">ج.م</span>
             </div>
           </div>
 
-          <div className="p-2.5 sm:p-3 rounded-xl bg-rose-50/80 border border-rose-200/80">
+          <div className="p-3 rounded-xl bg-rose-50/80 border border-rose-200/80">
             <div className="text-[11px] text-rose-800 font-medium">فودافون كاش المستلم</div>
-            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-rose-700 mt-0.5">
+            <div className="text-lg font-bold font-mono tabular-nums text-rose-700 mt-0.5">
               {financials.totalDigitalCollected} <span className="text-xs font-normal text-rose-600">ج.م</span>
             </div>
           </div>
 
-          <div className="p-2.5 sm:p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
             <div className="text-[11px] text-slate-500">مطلوب تحصيله (كاش)</div>
-            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-amber-800 mt-0.5">
+            <div className="text-lg font-bold font-mono tabular-nums text-amber-800 mt-0.5">
               {financials.unpaidCashAmount} <span className="text-xs font-normal text-slate-500">ج.م</span>
             </div>
           </div>
 
-          <div className="p-2.5 sm:p-3 rounded-xl bg-rose-50/60 border border-rose-200/80">
+          <div className="p-3 rounded-xl bg-rose-50/60 border border-rose-200/80">
             <div className="text-[11px] text-rose-800 font-medium">مطلوب تحصيله (فودافون كاش)</div>
-            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-rose-700 mt-0.5">
+            <div className="text-lg font-bold font-mono tabular-nums text-rose-700 mt-0.5">
               {financials.unpaidDigitalAmount} <span className="text-xs font-normal text-rose-600">ج.م</span>
             </div>
           </div>
 
-          <div className="p-2.5 sm:p-3 rounded-xl bg-amber-50/70 border border-amber-200/80">
+          <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80">
             <div className="text-[11px] text-amber-900 font-medium">إجمالي الباقي للطلاب</div>
-            <div className="text-base sm:text-lg font-bold font-mono tabular-nums text-amber-900 mt-0.5">
+            <div className="text-lg font-bold font-mono tabular-nums text-amber-900 mt-0.5">
               {financials.totalChangeToReturn} <span className="text-xs font-normal text-amber-700">ج.م</span>
             </div>
           </div>

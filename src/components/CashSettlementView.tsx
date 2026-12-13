@@ -186,17 +186,17 @@ export const CashSettlementView: React.FC<CashSettlementViewProps> = ({
     <section
       id="cash-settlement"
       aria-label="الاسم والأوض والطلبات والباقي"
-      className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6"
+      className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6"
     >
       <div className="pb-3.5 border-b border-slate-100 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base sm:text-lg font-bold text-slate-900">
+            <h2 className="text-lg font-bold text-slate-900">
               الاسم والأوض والطلبات والباقي
             </h2>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
             <select
               aria-label="فلترة حسب الأوضة في جدول الحساب"
               value={selectedRoom}
@@ -219,7 +219,7 @@ export const CashSettlementView: React.FC<CashSettlementViewProps> = ({
               placeholder="بحث بالاسم أو الطلب..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="h-8 w-40 sm:w-48 px-2.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+              className="h-8 min-w-0 flex-1 sm:flex-none sm:w-48 px-2.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
             />
           </div>
         </div>
@@ -364,13 +364,13 @@ export const CashSettlementView: React.FC<CashSettlementViewProps> = ({
                     {groupedItems.map((item) => (
                       <span
                         key={item.key}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 font-semibold text-slate-900"
+                        className="inline-flex flex-wrap items-center gap-1 max-w-full break-words px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 font-semibold text-slate-900"
                       >
-                        <strong className="font-mono tabular-nums text-amber-800">
+                        <strong className="font-mono tabular-nums text-amber-800 shrink-0">
                           {item.quantity} ×
                         </strong>
-                        <span>{item.itemName}</span>
-                        <span className="text-slate-500 font-mono tabular-nums">
+                        <span className="break-words">{item.itemName}</span>
+                        <span className="text-slate-500 font-mono tabular-nums shrink-0">
                           (سعر {item.unitPrice} ج.م)
                         </span>
                       </span>
