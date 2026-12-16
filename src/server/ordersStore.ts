@@ -15,6 +15,8 @@ export interface StoredOtpChallenge {
 
 export interface PersistedAppState {
   orders: RoommateOrderItem[];
+  ordersUpdatedAt: number;
+  hasPersistedOrdersMutation: boolean;
   sessionStatus: SessionStatus;
   isOrdersLocked: boolean;
   sessionStatusUpdatedAt: number;
@@ -56,21 +58,70 @@ function readJson<T>(filePath: string, fallback: T): T {
 }
 
 function writeJson(filePath: string, value: unknown): void {
+  let tmpPath = '';
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(value, null, 2), 'utf8');
+    tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(value, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
   } catch {
-    // ignore disk errors
+    if (tmpPath) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    try {
+      fs.writeFileSync(filePath, JSON.stringify(value, null, 2), 'utf8');
+    } catch {
+      // ignore disk errors
+    }
   }
 }
 
-export function loadPersistedOrders(runtimeDir?: string): RoommateOrderItem[] {
-  const parsed = readJson<unknown>(getPaths(runtimeDir).orders, []);
-  return Array.isArray(parsed) ? (parsed as RoommateOrderItem[]) : [];
+export function loadPersistedOrdersRecord(runtimeDir?: string): {
+  orders: RoommateOrderItem[];
+  updatedAt: number;
+  exists: boolean;
+} {
+  const ordersPath = getPaths(runtimeDir).orders;
+  if (!fs.existsSync(ordersPath)) {
+    return { orders: [], updatedAt: 0, exists: false };
+  }
+  const parsed = readJson<unknown>(ordersPath, null);
+  if (Array.isArray(parsed)) {
+    const orders = parsed as RoommateOrderItem[];
+    return {
+      orders,
+      updatedAt: orders.length > 0 ? Date.now() : 0,
+      exists: true,
+    };
+  }
+  if (parsed && typeof parsed === 'object') {
+    const obj = parsed as { orders?: unknown; updatedAt?: unknown };
+    const orders = Array.isArray(obj.orders) ? (obj.orders as RoommateOrderItem[]) : [];
+    const updatedAt = Number.isFinite(Number(obj.updatedAt)) ? Number(obj.updatedAt) : 0;
+    return {
+      orders,
+      updatedAt,
+      exists: true,
+    };
+  }
+  return { orders: [], updatedAt: 0, exists: false };
 }
 
-export function savePersistedOrders(orders: RoommateOrderItem[], runtimeDir?: string): void {
-  writeJson(getPaths(runtimeDir).orders, orders);
+export function loadPersistedOrders(runtimeDir?: string): RoommateOrderItem[] {
+  return loadPersistedOrdersRecord(runtimeDir).orders;
+}
+
+export function savePersistedOrders(
+  orders: RoommateOrderItem[],
+  runtimeDir?: string,
+  updatedAt: number = Date.now()
+): void {
+  const cleanUpdatedAt = Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now();
+  writeJson(getPaths(runtimeDir).orders, { orders, updatedAt: cleanUpdatedAt });
 }
 
 export function loadPersistedSessionStatusRecord(runtimeDir?: string): {
@@ -181,6 +232,7 @@ export function savePersistedClearEpoch(clearedAtMs: number, runtimeDir?: string
 }
 
 export function loadFullAppState(runtimeDir?: string): PersistedAppState {
+  const ordersRec = loadPersistedOrdersRecord(runtimeDir);
   const statusRec = loadPersistedSessionStatusRecord(runtimeDir);
   const lockRec = loadPersistedLockRecord(runtimeDir);
   const sessionStatus = statusRec.status;
@@ -188,8 +240,12 @@ export function loadFullAppState(runtimeDir?: string): PersistedAppState {
   const sessionStatusUpdatedAt = Math.max(statusRec.updatedAt, lockRec.updatedAt);
   const delivery = loadPersistedDeliveryState(runtimeDir);
   const syrian = loadPersistedSyrianMenuState(runtimeDir);
+  const clearEpoch = loadPersistedClearEpoch(runtimeDir);
+  const ordersUpdatedAt = Math.max(ordersRec.updatedAt, clearEpoch);
   return {
-    orders: loadPersistedOrders(runtimeDir),
+    orders: ordersRec.orders,
+    ordersUpdatedAt,
+    hasPersistedOrdersMutation: ordersRec.exists || clearEpoch > 0,
     sessionStatus,
     isOrdersLocked,
     sessionStatusUpdatedAt,
@@ -198,7 +254,7 @@ export function loadFullAppState(runtimeDir?: string): PersistedAppState {
     deliveryUpdatedAt: delivery.updatedAt,
     isSyrianMenuEnabled: syrian.enabled,
     syrianMenuUpdatedAt: syrian.updatedAt,
-    lastClearedAtMs: loadPersistedClearEpoch(runtimeDir),
+    lastClearedAtMs: clearEpoch,
   };
 }
 

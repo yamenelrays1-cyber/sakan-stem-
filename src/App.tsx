@@ -25,6 +25,7 @@ import {
   filterOrdersAfterClearEpoch,
   mergeDraftItemIntoCart,
   prepareOrdersForSupervisorSubmission,
+  reconcileMasterOrdersFromServer,
 } from './utils/orderAggregator';
 import {
   sanitizeTextInput,
@@ -78,6 +79,7 @@ const LOCAL_STORAGE_DEVICE_ID_KEY = 'sakan_phone_device_id_v1';
 const LOCAL_STORAGE_BASE_PHONE_ID_KEY = 'sakan_base_phone_id_v1';
 const STUDENT_DRAFT_ORDERS_KEY = 'sakan_student_draft_orders_v1';
 const STUDENT_SENT_ORDERS_KEY = 'sakan_student_sent_orders_v1';
+const MASTER_ALL_ORDERS_KEY = 'sakan_master_all_orders_v1';
 const SUPERVISOR_CLEAR_EPOCH_KEY = 'sakan_supervisor_clear_epoch_v1';
 const DELETED_ORDER_IDS_KEY = 'sakan_deleted_order_ids_v1';
 
@@ -287,7 +289,14 @@ export default function App() {
       readStoredClearEpoch()
     ).filter((o) => !deleted.has(o.id));
   });
-  const [masterAllOrders, setMasterAllOrders] = useState<RoommateOrderItem[]>([]);
+  const [masterAllOrders, setMasterAllOrders] = useState<RoommateOrderItem[]>(() => {
+    const deleted = readStoredDeletedIds();
+    return filterOrdersAfterClearEpoch(
+      readStoredOrdersList(MASTER_ALL_ORDERS_KEY),
+      readStoredClearEpoch()
+    ).filter((o) => !deleted.has(o.id));
+  });
+  const [firestoreMasterOrders, setFirestoreMasterOrders] = useState<RoommateOrderItem[]>([]);
 
   const [savedStudentName, setSavedStudentName] = useState<string>(getSavedStudentName);
   const [savedStudentRoom, setSavedStudentRoom] = useState<DormRoom | ''>(getSavedStudentRoom);
@@ -425,32 +434,12 @@ export default function App() {
   const lastKnownSessionStatusRef = useRef<SessionStatus | null>(null);
   const initialSyncSettledRef = useRef<boolean>(false);
   const lastLocalDeliveryWriteMsRef = useRef<number>(0);
-  const lastDeliveryUpdatedAtMsRef = useRef<number>((() => {
-    try {
-      const v = Number(localStorage.getItem('sakan_delivery_updated_at_v1'));
-      return Number.isFinite(v) && v > 0 ? v : 0;
-    } catch {
-      return 0;
-    }
-  })());
+  const lastDeliveryUpdatedAtMsRef = useRef<number>(0);
   const lastLocalSyrianWriteMsRef = useRef<number>(0);
-  const lastSyrianUpdatedAtMsRef = useRef<number>((() => {
-    try {
-      const v = Number(localStorage.getItem('sakan_syrian_updated_at_v1'));
-      return Number.isFinite(v) && v > 0 ? v : 0;
-    } catch {
-      return 0;
-    }
-  })());
+  const lastSyrianUpdatedAtMsRef = useRef<number>(0);
   const lastLocalLockWriteMsRef = useRef<number>(0);
-  const lastLockUpdatedAtMsRef = useRef<number>((() => {
-    try {
-      const v = Number(localStorage.getItem('sakan_session_status_updated_at_v1'));
-      return Number.isFinite(v) && v > 0 ? v : 0;
-    } catch {
-      return 0;
-    }
-  })());
+  const lastLockUpdatedAtMsRef = useRef<number>(0);
+  const lastMasterOrdersUpdatedAtRef = useRef<number>(0);
   const sessionStatusRef = useRef<SessionStatus>(sessionStatus);
   sessionStatusRef.current = sessionStatus;
   const isOrdersLockedRef = useRef<boolean>(isOrdersLocked);
@@ -547,6 +536,21 @@ export default function App() {
     []
   );
 
+  const persistMasterOrders = useCallback(
+    (updater: RoommateOrderItem[] | ((prev: RoommateOrderItem[]) => RoommateOrderItem[])) => {
+      setMasterAllOrders((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        try {
+          localStorage.setItem(MASTER_ALL_ORDERS_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    []
+  );
+
   const markOrderDeletedLocally = useCallback((orderId: string) => {
     deletedOrderIdsRef.current.add(orderId);
     try {
@@ -566,6 +570,10 @@ export default function App() {
 
       lastClearedAtMsRef.current = incomingClearedAtMs;
       setLastClearedAtMs(incomingClearedAtMs);
+      lastMasterOrdersUpdatedAtRef.current = Math.max(
+        lastMasterOrdersUpdatedAtRef.current,
+        incomingClearedAtMs
+      );
       deletedOrderIdsRef.current = new Set();
       try {
         localStorage.setItem(SUPERVISOR_CLEAR_EPOCH_KEY, String(incomingClearedAtMs));
@@ -577,10 +585,11 @@ export default function App() {
       persistDrafts((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
       persistSentVault((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
       setMyStudentOrders((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
-      setMasterAllOrders((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
+      persistMasterOrders((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
+      setFirestoreMasterOrders((prev) => filterOrdersAfterClearEpoch(prev, incomingClearedAtMs));
       setStudentOrderSubmittedMsg(null);
     },
-    [persistDrafts, persistSentVault]
+    [persistDrafts, persistSentVault, persistMasterOrders]
   );
 
   const handleSubscribedPush = useCallback((subJson: PushSubscriptionJSON) => {
@@ -831,13 +840,15 @@ export default function App() {
           if (isCancelled) return;
           unsubFirestore = mod.subscribeToHouseSessionRealtime({
             onSessionUpdate: (s) => {
-              applyIncomingSessionStatus(s.status);
-              applyIncomingDeliveryState(
-                s.deliveryFee >= 0 ? s.isDeliveryEnabled : false,
-                s.deliveryFee,
-                0
-              );
-              applyIncomingSyrianMenuState(s.isSyrianMenuEnabled, 0);
+              if (s.updatedAtMs > 0) {
+                applyIncomingSessionStatus(s.status, false, false, s.updatedAtMs);
+                applyIncomingDeliveryState(
+                  s.deliveryFee >= 0 ? s.isDeliveryEnabled : false,
+                  s.deliveryFee,
+                  s.updatedAtMs
+                );
+                applyIncomingSyrianMenuState(s.isSyrianMenuEnabled, s.updatedAtMs);
+              }
             },
             onItemsUpdate: (items) => {
               const nextIds = new Set(items.map((i) => i.id));
@@ -849,7 +860,7 @@ export default function App() {
               }
               firestoreKnownIdsRef.current = nextIds;
 
-              setMasterAllOrders(items);
+              setFirestoreMasterOrders(items);
 
               if (removedIds.length > 0) {
                 setMyStudentOrders((prev) => prev.filter((o) => !removedIds.includes(o.id)));
@@ -887,6 +898,14 @@ export default function App() {
         merged.set(ord.id, ord);
       }
     }
+    for (const ord of filterOrdersAfterClearEpoch(firestoreMasterOrders, epoch)) {
+      if (!deletedIds.has(ord.id)) {
+        const existing = merged.get(ord.id);
+        if (!existing || ord.updatedAt >= existing.updatedAt) {
+          merged.set(ord.id, ord);
+        }
+      }
+    }
     for (const ord of filterOrdersAfterClearEpoch(masterAllOrders, epoch)) {
       if (!deletedIds.has(ord.id)) {
         const existing = merged.get(ord.id);
@@ -898,7 +917,7 @@ export default function App() {
     return Array.from(merged.values()).sort((a, b) =>
       b.createdAt.localeCompare(a.createdAt)
     );
-  }, [myStudentOrders, masterAllOrders, lastClearedAtMs]);
+  }, [myStudentOrders, firestoreMasterOrders, masterAllOrders, lastClearedAtMs]);
 
   const matchesActiveStudent = useCallback(
     (ord: RoommateOrderItem) => {
@@ -930,6 +949,7 @@ export default function App() {
 
     for (const ord of persistedSentOrders) consider(ord);
     for (const ord of myStudentOrders) consider(ord);
+    for (const ord of firestoreMasterOrders) consider(ord);
     for (const ord of masterAllOrders) consider(ord);
 
     return Array.from(merged.values()).sort((a, b) =>
@@ -938,6 +958,7 @@ export default function App() {
   }, [
     persistedSentOrders,
     myStudentOrders,
+    firestoreMasterOrders,
     masterAllOrders,
     matchesActiveStudent,
     lastClearedAtMs,
@@ -1076,11 +1097,25 @@ export default function App() {
           typeof data.lastClearedAtMs === 'number' ? data.lastClearedAtMs : 0
         );
         if (Array.isArray(data.orders)) {
-          setMasterAllOrders(
-            filterOrdersAfterClearEpoch(data.orders, effectiveEpoch).filter(
-              (o) => !deletedOrderIdsRef.current.has(o.id)
-            )
-          );
+          const incomingOrdersUpdatedAt =
+            typeof data.ordersUpdatedAt === 'number' ? data.ordersUpdatedAt : 0;
+          const hasPersistedOrdersMutation =
+            typeof data.hasPersistedOrdersMutation === 'boolean'
+              ? data.hasPersistedOrdersMutation
+              : data.orders.length > 0;
+          persistMasterOrders((prev) => {
+            const reconciled = reconcileMasterOrdersFromServer({
+              currentOrders: prev,
+              incomingOrders: data.orders,
+              incomingOrdersUpdatedAt,
+              lastSyncedUpdatedAt: lastMasterOrdersUpdatedAtRef.current,
+              hasPersistedOrdersMutation,
+              effectiveClearEpochMs: effectiveEpoch,
+              deletedOrderIds: deletedOrderIdsRef.current,
+            });
+            lastMasterOrdersUpdatedAtRef.current = reconciled.nextSyncedUpdatedAt;
+            return reconciled.orders;
+          });
         }
         const incomingLockTs =
           typeof data.sessionStatusUpdatedAt === 'number' ? data.sessionStatusUpdatedAt : 0;
@@ -1115,6 +1150,7 @@ export default function App() {
     getSupervisorAuthHeaders,
     handleSupervisorUnauthorized,
     applyClearEpoch,
+    persistMasterOrders,
     applyIncomingLockState,
     applyIncomingSessionStatus,
     applyIncomingDeliveryState,
@@ -1130,6 +1166,23 @@ export default function App() {
       fetchMasterOrders();
     }
   }, [edition, isMasterUnlocked, supervisorToken, fetchMasterOrders]);
+
+  // Immediate resync when returning to app / focusing window
+  useEffect(() => {
+    const syncNow = () => {
+      if (document.visibilityState === 'hidden') return;
+      void fetchMyPhoneOrders();
+      if (editionRef.current === 'master' && isMasterUnlocked && supervisorTokenRef.current) {
+        void fetchMasterOrders();
+      }
+    };
+    window.addEventListener('focus', syncNow);
+    document.addEventListener('visibilitychange', syncNow);
+    return () => {
+      window.removeEventListener('focus', syncNow);
+      document.removeEventListener('visibilitychange', syncNow);
+    };
+  }, [isMasterUnlocked, fetchMyPhoneOrders, fetchMasterOrders]);
 
   // Background polling fallback (every 5s) so serverless Vercel & offline recovery stay in sync
   useEffect(() => {
@@ -1152,6 +1205,8 @@ export default function App() {
       try {
         const parsed = JSON.parse(event.data) as {
           type?: string;
+          ordersUpdatedAt?: number;
+          hasPersistedOrdersMutation?: boolean;
           sessionStatus?: SessionStatus;
           isOrdersLocked?: boolean;
           sessionStatusUpdatedAt?: number;
@@ -1199,10 +1254,15 @@ export default function App() {
             typeof parsed.syrianMenuUpdatedAt === 'number' ? parsed.syrianMenuUpdatedAt : 0
           );
         }
+        const isConnectedWithNewOrders =
+          parsed.type === 'connected' &&
+          Boolean(parsed.hasPersistedOrdersMutation) &&
+          typeof parsed.ordersUpdatedAt === 'number' &&
+          parsed.ordersUpdatedAt > lastMasterOrdersUpdatedAtRef.current;
         if (
-          parsed.type === 'connected' ||
           parsed.type === 'orders:updated' ||
-          parsed.type === 'orders:cleared'
+          parsed.type === 'orders:cleared' ||
+          isConnectedWithNewOrders
         ) {
           void fetchMyPhoneOrders();
           if (isMasterUnlocked && supervisorTokenRef.current) {
@@ -1324,6 +1384,7 @@ export default function App() {
     }
     setEdition('student');
     setShowEntryScreen(false);
+    void fetchMyPhoneOrders();
     if (firebaseOptedIn && firebaseModuleRef.current) {
       void firebaseModuleRef.current.ensureHouseMembershipInFirestore({
         personName: trimmedName,
@@ -1846,7 +1907,7 @@ export default function App() {
       }
     }
 
-    setMasterAllOrders((prev) =>
+    persistMasterOrders((prev) =>
       prev.map((o) =>
         itemIds.includes(o.id)
           ? {
@@ -1930,7 +1991,7 @@ export default function App() {
         };
       });
 
-    setMasterAllOrders(applyLocalChange);
+    persistMasterOrders(applyLocalChange);
     setMyStudentOrders(applyLocalChange);
 
     try {
@@ -1997,7 +2058,7 @@ export default function App() {
       return [...addedOrders, ...filtered];
     };
 
-    setMasterAllOrders(applyListUpdate);
+    persistMasterOrders(applyListUpdate);
     setMyStudentOrders((prev) => {
       const touchesMine = prev.some(
         (o) => deletedSet.has(o.id) || updatedById.has(o.id)
@@ -2078,7 +2139,7 @@ export default function App() {
       }
     }
 
-    setMasterAllOrders((prev) =>
+    persistMasterOrders((prev) =>
       prev.map((o) =>
         itemIds.includes(o.id)
           ? {
@@ -2135,7 +2196,7 @@ export default function App() {
       }
     }
 
-    setMasterAllOrders((prev) =>
+    persistMasterOrders((prev) =>
       prev.map((o) =>
         o.normalizedItemKey === normalizedKey
           ? { ...o, isPurchased: targetPurchasedState, updatedAt: nowIso }
@@ -2196,7 +2257,8 @@ export default function App() {
     const remainingSentOrders = combinedMySentOrders.filter((o) => o.id !== orderId);
     persistSentVault((prev) => prev.filter((o) => o.id !== orderId));
     setMyStudentOrders((prev) => prev.filter((o) => o.id !== orderId));
-    setMasterAllOrders((prev) => prev.filter((o) => o.id !== orderId));
+    persistMasterOrders((prev) => prev.filter((o) => o.id !== orderId));
+    setFirestoreMasterOrders((prev) => prev.filter((o) => o.id !== orderId));
 
     if (firebaseOptedIn && firebaseModuleRef.current) {
       void firebaseModuleRef.current.deleteOrderItemFromFirestore(orderId);
@@ -2361,7 +2423,7 @@ export default function App() {
 
   const handleUpdateDeliverySettings = async (nextEnabled: boolean, nextFee: number) => {
     const cleanFee = Math.max(0, Math.round((Number(nextFee) || 0) * 100) / 100);
-    const nowMs = Date.now();
+    const nowMs = Math.max(Date.now(), lastDeliveryUpdatedAtMsRef.current + 1);
     lastLocalDeliveryWriteMsRef.current = nowMs;
     lastDeliveryUpdatedAtMsRef.current = nowMs;
     setIsDeliveryEnabled(nextEnabled);
@@ -2401,7 +2463,7 @@ export default function App() {
 
   const handleToggleSyrianMenu = async () => {
     const nextEnabled = !isSyrianMenuEnabled;
-    const nowMs = Date.now();
+    const nowMs = Math.max(Date.now(), lastSyrianUpdatedAtMsRef.current + 1);
     lastLocalSyrianWriteMsRef.current = nowMs;
     lastSyrianUpdatedAtMsRef.current = nowMs;
     setIsSyrianMenuEnabled(nextEnabled);
@@ -2506,7 +2568,8 @@ export default function App() {
     }
 
     applyClearEpoch(clearedAtMs);
-    setMasterAllOrders([]);
+    persistMasterOrders([]);
+    setFirestoreMasterOrders([]);
     setMyStudentOrders([]);
     persistSentVault([]);
     persistDrafts([]);

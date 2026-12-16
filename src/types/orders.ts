@@ -167,6 +167,9 @@ export interface SupervisorStudentEditDraft {
   items: SupervisorEditedItemDraft[];
 }
 
+export type SyrianSpiceChoice = 'حار' | 'عادي';
+export const SYRIAN_SPICE_CHOICES: readonly SyrianSpiceChoice[] = ['حار', 'عادي'] as const;
+
 export interface SyrianMenuOption {
   id: string;
   groupTitle: string;

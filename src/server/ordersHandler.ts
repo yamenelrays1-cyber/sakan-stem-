@@ -83,6 +83,8 @@ function unauthorizedSupervisorResult(): HandlerResult {
 
 function buildPublicStateSlice(state: PersistedAppState) {
   return {
+    ordersUpdatedAt: state.ordersUpdatedAt,
+    hasPersistedOrdersMutation: state.hasPersistedOrdersMutation,
     sessionStatus: state.sessionStatus,
     isOrdersLocked: state.isOrdersLocked,
     sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
@@ -249,13 +251,23 @@ export function handleCreateOrderRequest(params: {
   };
 
   const nextOrders = [newOrder, ...state.orders.filter((o) => o.id !== newOrder.id)];
-  savePersistedOrders(nextOrders, runtimeDir);
-  const nextState: PersistedAppState = { ...state, orders: nextOrders };
+  const nextOrdersUpdatedAt = Math.max(Date.now(), state.ordersUpdatedAt + 1);
+  savePersistedOrders(nextOrders, runtimeDir, nextOrdersUpdatedAt);
+  const nextState: PersistedAppState = {
+    ...state,
+    orders: nextOrders,
+    ordersUpdatedAt: nextOrdersUpdatedAt,
+    hasPersistedOrdersMutation: true,
+  };
   params.options?.onBroadcast?.('orders:updated', nextState);
 
   return {
     status: 201,
-    body: { order: newOrder },
+    body: {
+      order: newOrder,
+      ordersUpdatedAt: nextOrdersUpdatedAt,
+      hasPersistedOrdersMutation: true,
+    },
   };
 }
 
@@ -366,9 +378,15 @@ export function handlePatchOrderRequest(params: {
         }
       : o
   );
-  savePersistedOrders(nextOrders, runtimeDir);
-  params.options?.onBroadcast?.('orders:updated', { ...state, orders: nextOrders });
-  return { status: 200, body: { ok: true } };
+  const nextOrdersUpdatedAt = Math.max(Date.now(), state.ordersUpdatedAt + 1);
+  savePersistedOrders(nextOrders, runtimeDir, nextOrdersUpdatedAt);
+  params.options?.onBroadcast?.('orders:updated', {
+    ...state,
+    orders: nextOrders,
+    ordersUpdatedAt: nextOrdersUpdatedAt,
+    hasPersistedOrdersMutation: true,
+  });
+  return { status: 200, body: { ok: true, ordersUpdatedAt: nextOrdersUpdatedAt } };
 }
 
 export function handleDeleteOrderRequest(params: {
@@ -431,9 +449,15 @@ export function handleDeleteOrderRequest(params: {
   }
 
   const nextOrders = state.orders.filter((o) => o.id !== params.id);
-  savePersistedOrders(nextOrders, runtimeDir);
-  params.options?.onBroadcast?.('orders:updated', { ...state, orders: nextOrders });
-  return { status: 200, body: { ok: true } };
+  const nextOrdersUpdatedAt = Math.max(Date.now(), state.ordersUpdatedAt + 1);
+  savePersistedOrders(nextOrders, runtimeDir, nextOrdersUpdatedAt);
+  params.options?.onBroadcast?.('orders:updated', {
+    ...state,
+    orders: nextOrders,
+    ordersUpdatedAt: nextOrdersUpdatedAt,
+    hasPersistedOrdersMutation: true,
+  });
+  return { status: 200, body: { ok: true, ordersUpdatedAt: nextOrdersUpdatedAt } };
 }
 
 export function handleOrderActionRequest(params: {
@@ -478,9 +502,15 @@ export function handleOrderActionRequest(params: {
       };
     });
 
-    savePersistedOrders(nextOrders, runtimeDir);
-    params.options?.onBroadcast?.('orders:updated', { ...state, orders: nextOrders });
-    return { status: 200, body: { ok: true } };
+    const nextOrdersUpdatedAt = Math.max(Date.now(), state.ordersUpdatedAt + 1);
+    savePersistedOrders(nextOrders, runtimeDir, nextOrdersUpdatedAt);
+    params.options?.onBroadcast?.('orders:updated', {
+      ...state,
+      orders: nextOrders,
+      ordersUpdatedAt: nextOrdersUpdatedAt,
+      hasPersistedOrdersMutation: true,
+    });
+    return { status: 200, body: { ok: true, ordersUpdatedAt: nextOrdersUpdatedAt } };
   }
 
   // All remaining actions require Supervisor authentication
@@ -530,9 +560,15 @@ export function handleOrderActionRequest(params: {
         };
       });
 
-      savePersistedOrders(nextOrders, runtimeDir);
-      params.options?.onBroadcast?.('orders:updated', { ...state, orders: nextOrders });
-      return { status: 200, body: { ok: true } };
+      const nextOrdersUpdatedAt = Math.max(Date.now(), state.ordersUpdatedAt + 1);
+      savePersistedOrders(nextOrders, runtimeDir, nextOrdersUpdatedAt);
+      params.options?.onBroadcast?.('orders:updated', {
+        ...state,
+        orders: nextOrders,
+        ordersUpdatedAt: nextOrdersUpdatedAt,
+        hasPersistedOrdersMutation: true,
+      });
+      return { status: 200, body: { ok: true, ordersUpdatedAt: nextOrdersUpdatedAt } };
     }
 
     case 'deliver-roommate': {
@@ -544,9 +580,15 @@ export function handleOrderActionRequest(params: {
       const nextOrders = state.orders.map((o) =>
         orderIds.includes(o.id) ? { ...o, isDelivered: targetDeliveredState, updatedAt: nowIso } : o
       );
-      savePersistedOrders(nextOrders, runtimeDir);
-      params.options?.onBroadcast?.('orders:updated', { ...state, orders: nextOrders });
-      return { status: 200, body: { ok: true } };
+      const nextOrdersUpdatedAt = Math.max(Date.now(), state.ordersUpdatedAt + 1);
+      savePersistedOrders(nextOrders, runtimeDir, nextOrdersUpdatedAt);
+      params.options?.onBroadcast?.('orders:updated', {
+        ...state,
+        orders: nextOrders,
+        ordersUpdatedAt: nextOrdersUpdatedAt,
+        hasPersistedOrdersMutation: true,
+      });
+      return { status: 200, body: { ok: true, ordersUpdatedAt: nextOrdersUpdatedAt } };
     }
 
     case 'toggle-group': {
@@ -558,9 +600,15 @@ export function handleOrderActionRequest(params: {
           ? { ...o, isPurchased: targetPurchasedState, updatedAt: nowIso }
           : o
       );
-      savePersistedOrders(nextOrders, runtimeDir);
-      params.options?.onBroadcast?.('orders:updated', { ...state, orders: nextOrders });
-      return { status: 200, body: { ok: true } };
+      const nextOrdersUpdatedAt = Math.max(Date.now(), state.ordersUpdatedAt + 1);
+      savePersistedOrders(nextOrders, runtimeDir, nextOrdersUpdatedAt);
+      params.options?.onBroadcast?.('orders:updated', {
+        ...state,
+        orders: nextOrders,
+        ordersUpdatedAt: nextOrdersUpdatedAt,
+        hasPersistedOrdersMutation: true,
+      });
+      return { status: 200, body: { ok: true, ordersUpdatedAt: nextOrdersUpdatedAt } };
     }
 
     case 'lock': {
@@ -662,6 +710,23 @@ export function handleOrderActionRequest(params: {
     }
 
     case 'delivery': {
+      const requestedUpdatedAt = Number(body.updatedAtMs);
+      if (
+        Number.isFinite(requestedUpdatedAt) &&
+        requestedUpdatedAt > 0 &&
+        state.deliveryUpdatedAt > 0 &&
+        requestedUpdatedAt < state.deliveryUpdatedAt
+      ) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            isDeliveryEnabled: state.isDeliveryEnabled,
+            deliveryFee: state.deliveryFee,
+            deliveryUpdatedAt: state.deliveryUpdatedAt,
+          },
+        };
+      }
       const nextEnabled =
         typeof body.enabled === 'boolean' ? body.enabled : state.isDeliveryEnabled;
       let nextFee = state.deliveryFee;
@@ -671,7 +736,11 @@ export function handleOrderActionRequest(params: {
           nextFee = Math.min(5000, Math.round(parsedFee * 100) / 100);
         }
       }
-      const nextUpdatedAt = Math.max(Date.now(), Number(body.updatedAtMs) || 0);
+      const nextUpdatedAt = Math.max(
+        Date.now(),
+        Number.isFinite(requestedUpdatedAt) ? requestedUpdatedAt : 0,
+        state.deliveryUpdatedAt
+      );
       savePersistedDeliveryState(nextEnabled, nextFee, nextUpdatedAt, runtimeDir);
       const nextState: PersistedAppState = {
         ...state,
@@ -692,9 +761,29 @@ export function handleOrderActionRequest(params: {
     }
 
     case 'syrian-menu': {
+      const requestedUpdatedAt = Number(body.updatedAtMs);
+      if (
+        Number.isFinite(requestedUpdatedAt) &&
+        requestedUpdatedAt > 0 &&
+        state.syrianMenuUpdatedAt > 0 &&
+        requestedUpdatedAt < state.syrianMenuUpdatedAt
+      ) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            isSyrianMenuEnabled: state.isSyrianMenuEnabled,
+            syrianMenuUpdatedAt: state.syrianMenuUpdatedAt,
+          },
+        };
+      }
       const nextEnabled =
         typeof body.enabled === 'boolean' ? body.enabled : state.isSyrianMenuEnabled;
-      const nextUpdatedAt = Math.max(Date.now(), Number(body.updatedAtMs) || 0);
+      const nextUpdatedAt = Math.max(
+        Date.now(),
+        Number.isFinite(requestedUpdatedAt) ? requestedUpdatedAt : 0,
+        state.syrianMenuUpdatedAt
+      );
       savePersistedSyrianMenuState(nextEnabled, nextUpdatedAt, runtimeDir);
       const nextState: PersistedAppState = {
         ...state,
@@ -713,14 +802,21 @@ export function handleOrderActionRequest(params: {
     }
 
     case 'clear': {
-      const nextClearedAtMs = Math.max(Date.now(), Number(body.clearedAtMs) || 0);
-      savePersistedOrders([], runtimeDir);
+      const nextClearedAtMs = Math.max(
+        Date.now(),
+        Number(body.clearedAtMs) || 0,
+        state.ordersUpdatedAt + 1,
+        state.lastClearedAtMs + 1
+      );
+      savePersistedOrders([], runtimeDir, nextClearedAtMs);
       savePersistedSessionStatus('open', runtimeDir, nextClearedAtMs);
       savePersistedLockState(false, runtimeDir, nextClearedAtMs);
       savePersistedClearEpoch(nextClearedAtMs, runtimeDir);
       const nextState: PersistedAppState = {
         ...state,
         orders: [],
+        ordersUpdatedAt: nextClearedAtMs,
+        hasPersistedOrdersMutation: true,
         sessionStatus: 'open',
         isOrdersLocked: false,
         sessionStatusUpdatedAt: nextClearedAtMs,
@@ -731,6 +827,8 @@ export function handleOrderActionRequest(params: {
         status: 200,
         body: {
           ok: true,
+          ordersUpdatedAt: nextClearedAtMs,
+          hasPersistedOrdersMutation: true,
           sessionStatus: 'open',
           isOrdersLocked: false,
           sessionStatusUpdatedAt: nextClearedAtMs,

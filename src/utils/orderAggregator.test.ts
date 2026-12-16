@@ -1350,3 +1350,274 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
   });
   assert.equal(authClear.status, 200);
 });
+
+test('reconcileMasterOrdersFromServer prevents cold or stale serverless polls from wiping Supervisor orders', async () => {
+  const { reconcileMasterOrdersFromServer } = await import('./orderAggregator.ts');
+  const existingOrders: RoommateOrderItem[] = [
+    createMockOrder({
+      id: 'ord_syr_1',
+      itemName: 'بطاطس كبير',
+      quantity: 1,
+      unitPrice: 35,
+      createdAt: '2026-12-16T21:10:00.000Z',
+      updatedAt: '2026-12-16T21:10:00.000Z',
+    }),
+    createMockOrder({
+      id: 'ord_syr_2',
+      itemName: 'تومية وسط',
+      quantity: 1,
+      unitPrice: 5,
+      createdAt: '2026-12-16T21:11:00.000Z',
+      updatedAt: '2026-12-16T21:11:00.000Z',
+    }),
+  ];
+
+  // 1. Cold container returns [] with hasPersistedOrdersMutation=false -> MUST preserve existingOrders
+  const coldPoll = reconcileMasterOrdersFromServer({
+    currentOrders: existingOrders,
+    incomingOrders: [],
+    incomingOrdersUpdatedAt: 0,
+    lastSyncedUpdatedAt: 1_765_900_000_000,
+    hasPersistedOrdersMutation: false,
+    effectiveClearEpochMs: 0,
+    deletedOrderIds: new Set(),
+  });
+  assert.equal(coldPoll.appliedServerList, false);
+  assert.equal(coldPoll.orders.length, 2);
+  assert.equal(coldPoll.nextSyncedUpdatedAt, 1_765_900_000_000);
+
+  // 2. Older container snapshot (ordersUpdatedAt < lastSyncedUpdatedAt) -> MUST preserve newer existingOrders
+  const stalePoll = reconcileMasterOrdersFromServer({
+    currentOrders: existingOrders,
+    incomingOrders: [existingOrders[0]],
+    incomingOrdersUpdatedAt: 1_765_899_990_000,
+    lastSyncedUpdatedAt: 1_765_900_000_000,
+    hasPersistedOrdersMutation: true,
+    effectiveClearEpochMs: 0,
+    deletedOrderIds: new Set(),
+  });
+  assert.equal(stalePoll.appliedServerList, false);
+  assert.equal(stalePoll.orders.length, 2);
+
+  // 3. Genuine Supervisor "مسح الكل" clear epoch wipes orders cleanly
+  const clearTs = Date.parse('2026-12-16T21:15:00.000Z');
+  const clearedPoll = reconcileMasterOrdersFromServer({
+    currentOrders: existingOrders,
+    incomingOrders: [],
+    incomingOrdersUpdatedAt: clearTs,
+    lastSyncedUpdatedAt: 1_765_900_000_000,
+    hasPersistedOrdersMutation: true,
+    effectiveClearEpochMs: clearTs,
+    deletedOrderIds: new Set(),
+  });
+  assert.equal(clearedPoll.appliedServerList, true);
+  assert.equal(clearedPoll.orders.length, 0);
+  assert.equal(clearedPoll.nextSyncedUpdatedAt, clearTs);
+});
+
+test('ordersHandler persists syrian-menu state across cold reads and tracks hasPersistedOrdersMutation', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { setupInitialSupervisorPasscode } = await import('../server/supervisorAuth.ts');
+  const {
+    handleGetOrdersRequest,
+    handleCreateOrderRequest,
+    handleOrderActionRequest,
+  } = await import('../server/ordersHandler.ts');
+
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sakan-syrian-test-'));
+  t.after(() => {
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
+
+  const envSecret = 'syrian_test_secret_at_least_32_chars_long';
+  const setup = setupInitialSupervisorPasscode('DormMaster#2026', {
+    runtimeDir,
+    envPasscode: '',
+    envSecret,
+  });
+  assert.equal(setup.ok, true);
+  const supervisorAuthHeaders = { authorization: `Bearer ${setup.token}` };
+  const opts = { runtimeDir, envPasscode: '', envSecret };
+
+  // Untouched runtime reports hasPersistedOrdersMutation=false
+  const freshGet = handleGetOrdersRequest({
+    query: { mode: 'student', deviceId: 'dev_fresh' },
+    options: opts,
+  });
+  assert.equal(freshGet.status, 200);
+  assert.equal(freshGet.body.hasPersistedOrdersMutation, false);
+  assert.equal(freshGet.body.isSyrianMenuEnabled, false);
+
+  // Supervisor enables Syrian sandwiches menu -> student GET immediately sees it
+  const syrianTs = Date.now() + 5_000;
+  const openSyrian = handleOrderActionRequest({
+    action: 'syrian-menu',
+    body: { enabled: true, updatedAtMs: syrianTs },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(openSyrian.status, 200);
+  assert.equal(openSyrian.body.isSyrianMenuEnabled, true);
+
+  // Stale Syrian menu OFF request with older timestamp is rejected
+  const staleOff = handleOrderActionRequest({
+    action: 'syrian-menu',
+    body: { enabled: false, updatedAtMs: syrianTs - 2_000 },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(staleOff.status, 200);
+  assert.equal(staleOff.body.isSyrianMenuEnabled, true);
+
+  const studentGet = handleGetOrdersRequest({
+    query: { mode: 'student', deviceId: 'dev_entering_student' },
+    options: opts,
+  });
+  assert.equal(studentGet.status, 200);
+  assert.equal(studentGet.body.isSyrianMenuEnabled, true);
+
+  // Syrian sandwich order advances ordersUpdatedAt and sets hasPersistedOrdersMutation=true
+  const createSyrianOrder = handleCreateOrderRequest({
+    body: {
+      id: 'ord_syrian_1',
+      deviceId: 'dev_entering_student',
+      roommateName: 'ياسين أحمد',
+      roomNumber: '404',
+      itemName: 'بطاطس كبير',
+      quantity: 1,
+      unitPrice: 35,
+      paymentMethod: 'cash',
+      cashPaidAmount: 35,
+    },
+    options: opts,
+  });
+  assert.equal(createSyrianOrder.status, 201);
+  assert.equal(createSyrianOrder.body.hasPersistedOrdersMutation, true);
+  assert.equal(Number(createSyrianOrder.body.ordersUpdatedAt) > 0, true);
+
+  const masterGet = handleGetOrdersRequest({
+    query: { mode: 'master' },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(masterGet.status, 200);
+  assert.equal(masterGet.body.hasPersistedOrdersMutation, true);
+  assert.equal((masterGet.body.orders as RoommateOrderItem[]).length, 1);
+});
+
+test('Syrian sandwich spice variants (حار / عادي) validate, aggregate separately, count as sandwiches, and edit in supervisor modal', async () => {
+  const {
+    parseSyrianSpiceItemName,
+    formatSyrianItemWithSpice,
+    findSyrianMenuItem,
+    validateOrderItemInput,
+    aggregateOrdersForMaster,
+    countSandwichesAndSauces,
+    applySupervisorStudentEdits,
+    calculateRoommateSummaries,
+  } = await import('./orderAggregator.ts');
+
+  assert.equal(formatSyrianItemWithSpice('بطاطس كبير', 'حار'), 'بطاطس كبير (حار)');
+  assert.equal(formatSyrianItemWithSpice('بطاطس كبير (عادي)', 'حار'), 'بطاطس كبير (حار)');
+  assert.deepEqual(parseSyrianSpiceItemName('بطاطس كبير (حار)'), {
+    baseItemName: 'بطاطس كبير',
+    spiceChoice: 'حار',
+  });
+  assert.equal(findSyrianMenuItem('بطاطس كبير (حار)')?.id, 'fries_l');
+  assert.equal(findSyrianMenuItem('بطاطس كبير (عادي)')?.unitPrice, 35);
+
+  const spicyValid = validateOrderItemInput(
+    {
+      roommateName: 'زياد محمد',
+      roomNumber: '405',
+      itemName: 'بطاطس كبير (حار)',
+      category: 'meals',
+      quantity: 1,
+      unitPrice: 999,
+      paymentMethod: 'cash',
+      cashPaidAmount: 35,
+      notes: '',
+    },
+    { isSyrianMenuEnabled: true }
+  );
+  assert.equal(spicyValid.valid, true);
+  assert.equal(spicyValid.sanitized?.itemName, 'بطاطس كبير (حار)');
+  assert.equal(spicyValid.sanitized?.unitPrice, 35);
+
+  const regularValid = validateOrderItemInput(
+    {
+      roommateName: 'زياد محمد',
+      roomNumber: '405',
+      itemName: 'بطاطس كبير (عادي)',
+      category: 'meals',
+      quantity: 2,
+      unitPrice: 35,
+      paymentMethod: 'cash',
+      cashPaidAmount: 70,
+      notes: '',
+    },
+    { isSyrianMenuEnabled: true }
+  );
+  assert.equal(regularValid.valid, true);
+  assert.equal(regularValid.sanitized?.itemName, 'بطاطس كبير (عادي)');
+
+  const orders: RoommateOrderItem[] = [
+    createMockOrder({
+      id: 'sp1',
+      roommateName: 'زياد محمد',
+      roomNumber: '405',
+      itemName: spicyValid.sanitized!.itemName,
+      normalizedItemKey: spicyValid.sanitized!.normalizedItemKey,
+      quantity: 1,
+      unitPrice: 35,
+    }),
+    createMockOrder({
+      id: 'sp2',
+      roommateName: 'زياد محمد',
+      roomNumber: '405',
+      itemName: regularValid.sanitized!.itemName,
+      normalizedItemKey: regularValid.sanitized!.normalizedItemKey,
+      quantity: 2,
+      unitPrice: 35,
+    }),
+    createMockOrder({
+      id: 'sc1',
+      roommateName: 'زياد محمد',
+      roomNumber: '405',
+      itemName: 'تومية وسط',
+      normalizedItemKey: 'تومية وسط',
+      quantity: 1,
+      unitPrice: 5,
+    }),
+  ];
+
+  const agg = aggregateOrdersForMaster(orders);
+  assert.equal(agg.length, 3);
+  assert.equal(agg.some((a) => a.displayName === 'بطاطس كبير (حار)' && a.totalQuantity === 1), true);
+  assert.equal(agg.some((a) => a.displayName === 'بطاطس كبير (عادي)' && a.totalQuantity === 2), true);
+
+  const counts = countSandwichesAndSauces(orders);
+  assert.equal(counts.sandwichesCount, 3);
+  assert.equal(counts.saucesCount, 1);
+
+  const summaries = calculateRoommateSummaries(orders, 0);
+  assert.equal(summaries.length, 1);
+  const edited = applySupervisorStudentEdits(summaries[0], {
+    roommateName: 'زياد محمد',
+    roomNumber: 'غرفة 405',
+    paymentMethod: 'cash',
+    isFullyPaid: false,
+    cashPaidAmount: 110,
+    items: [
+      { id: 'sp1', itemName: 'بطاطس كبير (حار)', quantity: 1, unitPrice: 35 },
+      { id: 'sp2', itemName: 'بطاطس كبير (حار)', quantity: 2, unitPrice: 35 },
+      { id: 'sc1', itemName: 'تومية وسط', quantity: 1, unitPrice: 5 },
+    ],
+  });
+  assert.equal(edited.valid, true);
+  assert.equal(edited.updatedOrders[1].itemName, 'بطاطس كبير (حار)');
+});
+
+

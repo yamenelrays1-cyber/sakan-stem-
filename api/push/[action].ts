@@ -5,6 +5,10 @@ import {
   ensureVapidConfigured,
   mergeIncomingSubscriptionsList,
 } from '../../src/server/pushService.ts';
+import {
+  pullSharedSnapshotToDisk,
+  pushDiskSnapshotToSharedKv,
+} from '../../src/server/sharedKvStore.ts';
 
 interface ServerlessRequest {
   method?: string;
@@ -58,6 +62,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
 
   if (req.method === 'POST' && action === 'subscribe') {
     try {
+      await pullSharedSnapshotToDisk();
       const body = parseBody(req.body);
       const sub = body.subscription as webpush.PushSubscription | undefined;
       const subs = Array.isArray(body.subscriptions) ? body.subscriptions : [];
@@ -67,6 +72,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
         return;
       }
       const merged = mergeIncomingSubscriptionsList(listToMerge);
+      await pushDiskSnapshotToSharedKv();
       res.status(200).json({ ok: true, totalSubscriptions: merged.length });
     } catch {
       res.status(400).json({ error: 'Invalid subscription payload' });
@@ -76,6 +82,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
 
   if (req.method === 'POST' && action === 'test-background') {
     try {
+      await pullSharedSnapshotToDisk();
       ensureVapidConfigured();
       const body = parseBody(req.body);
       const sub = body.subscription as webpush.PushSubscription | undefined;
@@ -84,6 +91,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       const delayMs = Math.max(0, Math.min(4000, Number(body.delayMs) || 1500));
 
       mergeIncomingSubscriptionsList(sub ? [sub, ...subs] : subs);
+      await pushDiskSnapshotToSharedKv();
       if (delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }

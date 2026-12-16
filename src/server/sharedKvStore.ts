@@ -1,0 +1,225 @@
+import type webpush from 'web-push';
+import {
+  loadFullAppState,
+  loadPushSubscriptions,
+  savePersistedClearEpoch,
+  savePersistedDeliveryState,
+  savePersistedLockState,
+  savePersistedOrders,
+  savePersistedSessionStatus,
+  savePersistedSyrianMenuState,
+  savePushSubscriptions,
+  type PersistedAppState,
+} from './ordersStore.ts';
+import { DEFAULT_RUNTIME_DATA_DIR } from './supervisorAuth.ts';
+
+const SHARED_SNAPSHOT_KEY = 'sakan:shared:snapshot:v1';
+
+interface SharedKvConfig {
+  url: string;
+  token: string;
+}
+
+export interface SharedAppSnapshot {
+  orders: PersistedAppState['orders'];
+  ordersUpdatedAt: number;
+  hasPersistedOrdersMutation: boolean;
+  sessionStatus: PersistedAppState['sessionStatus'];
+  isOrdersLocked: boolean;
+  sessionStatusUpdatedAt: number;
+  isDeliveryEnabled: boolean;
+  deliveryFee: number;
+  deliveryUpdatedAt: number;
+  isSyrianMenuEnabled: boolean;
+  syrianMenuUpdatedAt: number;
+  lastClearedAtMs: number;
+  subscriptions?: webpush.PushSubscription[];
+}
+
+export function getSharedKvConfig(): SharedKvConfig | null {
+  const url = (
+    process.env.KV_REST_API_URL ||
+    process.env.UPSTASH_REDIS_REST_URL ||
+    process.env.REDIS_REST_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const token = (
+    process.env.KV_REST_API_TOKEN ||
+    process.env.UPSTASH_REDIS_REST_TOKEN ||
+    process.env.REDIS_REST_TOKEN ||
+    ''
+  ).trim();
+  if (!url || !token) return null;
+  return { url, token };
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 2500
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function pullSharedSnapshotToDisk(
+  runtimeDir: string = DEFAULT_RUNTIME_DATA_DIR
+): Promise<boolean> {
+  const cfg = getSharedKvConfig();
+  if (!cfg) return false;
+
+  try {
+    const res = await fetchWithTimeout(
+      `${cfg.url}/get/${encodeURIComponent(SHARED_SNAPSHOT_KEY)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+        },
+      }
+    );
+    if (!res.ok) return false;
+    const payload = (await res.json()) as { result?: string | null };
+    if (!payload || typeof payload.result !== 'string' || !payload.result.trim()) {
+      return false;
+    }
+
+    const remote = JSON.parse(payload.result) as Partial<SharedAppSnapshot>;
+    if (!remote || typeof remote !== 'object') return false;
+
+    const local = loadFullAppState(runtimeDir);
+
+    const remoteClearedAt =
+      Number.isFinite(Number(remote.lastClearedAtMs)) && Number(remote.lastClearedAtMs) > 0
+        ? Number(remote.lastClearedAtMs)
+        : 0;
+    if (remoteClearedAt > local.lastClearedAtMs) {
+      savePersistedClearEpoch(remoteClearedAt, runtimeDir);
+    }
+
+    const remoteOrdersUpdatedAt =
+      Number.isFinite(Number(remote.ordersUpdatedAt)) && Number(remote.ordersUpdatedAt) > 0
+        ? Number(remote.ordersUpdatedAt)
+        : 0;
+
+    if (
+      remote.hasPersistedOrdersMutation &&
+      Array.isArray(remote.orders) &&
+      (remoteOrdersUpdatedAt > local.ordersUpdatedAt ||
+        remoteClearedAt > local.lastClearedAtMs ||
+        !local.hasPersistedOrdersMutation)
+    ) {
+      savePersistedOrders(
+        remote.orders,
+        runtimeDir,
+        Math.max(remoteOrdersUpdatedAt, remoteClearedAt, Date.now())
+      );
+    }
+
+    const remoteSessionTs =
+      Number.isFinite(Number(remote.sessionStatusUpdatedAt)) &&
+      Number(remote.sessionStatusUpdatedAt) > 0
+        ? Number(remote.sessionStatusUpdatedAt)
+        : 0;
+    if (remoteSessionTs > local.sessionStatusUpdatedAt) {
+      const nextStatus =
+        remote.sessionStatus === 'sent' || remote.sessionStatus === 'arrived'
+          ? remote.sessionStatus
+          : 'open';
+      const nextLocked = nextStatus !== 'open' ? true : Boolean(remote.isOrdersLocked);
+      savePersistedSessionStatus(nextStatus, runtimeDir, remoteSessionTs);
+      savePersistedLockState(nextLocked, runtimeDir, remoteSessionTs);
+    }
+
+    const remoteDeliveryTs =
+      Number.isFinite(Number(remote.deliveryUpdatedAt)) && Number(remote.deliveryUpdatedAt) > 0
+        ? Number(remote.deliveryUpdatedAt)
+        : 0;
+    if (remoteDeliveryTs > local.deliveryUpdatedAt) {
+      const fee = Math.max(0, Math.round((Number(remote.deliveryFee) || 0) * 100) / 100);
+      savePersistedDeliveryState(
+        Boolean(remote.isDeliveryEnabled),
+        fee,
+        remoteDeliveryTs,
+        runtimeDir
+      );
+    }
+
+    const remoteSyrianTs =
+      Number.isFinite(Number(remote.syrianMenuUpdatedAt)) &&
+      Number(remote.syrianMenuUpdatedAt) > 0
+        ? Number(remote.syrianMenuUpdatedAt)
+        : 0;
+    if (remoteSyrianTs > local.syrianMenuUpdatedAt) {
+      savePersistedSyrianMenuState(
+        Boolean(remote.isSyrianMenuEnabled),
+        remoteSyrianTs,
+        runtimeDir
+      );
+    }
+
+    if (Array.isArray(remote.subscriptions) && remote.subscriptions.length > 0) {
+      const localSubs = loadPushSubscriptions(runtimeDir);
+      const map = new Map<string, webpush.PushSubscription>();
+      for (const s of localSubs) {
+        if (s && typeof s.endpoint === 'string') map.set(s.endpoint, s);
+      }
+      for (const s of remote.subscriptions) {
+        if (s && typeof s.endpoint === 'string' && !map.has(s.endpoint)) {
+          map.set(s.endpoint, s);
+        }
+      }
+      savePushSubscriptions(Array.from(map.values()), runtimeDir);
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function pushDiskSnapshotToSharedKv(
+  runtimeDir: string = DEFAULT_RUNTIME_DATA_DIR
+): Promise<boolean> {
+  const cfg = getSharedKvConfig();
+  if (!cfg) return false;
+
+  try {
+    const state = loadFullAppState(runtimeDir);
+    const subscriptions = loadPushSubscriptions(runtimeDir);
+    const snapshot: SharedAppSnapshot = {
+      orders: state.orders,
+      ordersUpdatedAt: state.ordersUpdatedAt,
+      hasPersistedOrdersMutation: state.hasPersistedOrdersMutation,
+      sessionStatus: state.sessionStatus,
+      isOrdersLocked: state.isOrdersLocked,
+      sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
+      isDeliveryEnabled: state.isDeliveryEnabled,
+      deliveryFee: state.deliveryFee,
+      deliveryUpdatedAt: state.deliveryUpdatedAt,
+      isSyrianMenuEnabled: state.isSyrianMenuEnabled,
+      syrianMenuUpdatedAt: state.syrianMenuUpdatedAt,
+      lastClearedAtMs: state.lastClearedAtMs,
+      subscriptions,
+    };
+
+    const res = await fetchWithTimeout(cfg.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['SET', SHARED_SNAPSHOT_KEY, JSON.stringify(snapshot)]),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}

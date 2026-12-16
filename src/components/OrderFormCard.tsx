@@ -1,13 +1,20 @@
 import React, { useState, useEffect } from 'react';
 import {
   SYRIAN_SANDWICHES_MENU,
+  SYRIAN_SPICE_CHOICES,
   type DormRoom,
   type OrderCategory,
   type PaymentMethod,
   type RoommateOrderItem,
   type SyrianMenuOption,
+  type SyrianSpiceChoice,
 } from '../types/orders';
-import { validateOrderItemInput, findSyrianMenuItem } from '../utils/orderAggregator';
+import {
+  validateOrderItemInput,
+  findSyrianMenuItem,
+  formatSyrianItemWithSpice,
+  parseSyrianSpiceItemName,
+} from '../utils/orderAggregator';
 import {
   isReservedPlaceholderName,
   normalizeDormRoomInput,
@@ -93,6 +100,9 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
   const [itemName, setItemName] = useState<string>('');
   const [quantity, setQuantity] = useState<number>(1);
   const [unitPrice, setUnitPrice] = useState<string>('15');
+  const [selectedSpiceByOptId, setSelectedSpiceByOptId] = useState<
+    Record<string, SyrianSpiceChoice>
+  >({});
 
   const [validationError, setValidationError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -170,6 +180,14 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
   const activeDeliveryAmount =
     isDeliveryEnabled && deliveryFee > 0 ? Math.round(deliveryFee * 100) / 100 : 0;
 
+  const getSelectedSpiceForOption = (opt: SyrianMenuOption): SyrianSpiceChoice =>
+    selectedSpiceByOptId[opt.id] || 'عادي';
+
+  const getEffectiveSyrianItemName = (opt: SyrianMenuOption): string =>
+    opt.section === 'sandwiches'
+      ? formatSyrianItemWithSpice(opt.itemName, getSelectedSpiceForOption(opt))
+      : opt.itemName;
+
   const handleIncrementSyrianOption = async (opt: SyrianMenuOption) => {
     setValidationError(null);
     setSuccessMessage(null);
@@ -179,11 +197,12 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
       return;
     }
 
+    const effectiveItemName = getEffectiveSyrianItemName(opt);
     const validation = validateOrderItemInput(
       {
         roommateName,
         roomNumber,
-        itemName: opt.itemName,
+        itemName: effectiveItemName,
         category: 'meals',
         quantity: 1,
         unitPrice: opt.unitPrice,
@@ -199,7 +218,7 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
       return;
     }
 
-    setItemName(opt.itemName);
+    setItemName(validation.sanitized.itemName);
     setUnitPrice(String(opt.unitPrice));
     await onAddOrder(validation.sanitized);
   };
@@ -212,7 +231,19 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
       return;
     }
     if (onDecrementSyrianItem) {
-      await onDecrementSyrianItem(opt.itemName);
+      let targetName = getEffectiveSyrianItemName(opt);
+      if (opt.section === 'sandwiches') {
+        const activeSpice = getSelectedSpiceForOption(opt);
+        const hasExact = studentOrders.some((o) => o.itemName === targetName);
+        if (
+          !hasExact &&
+          activeSpice === 'عادي' &&
+          studentOrders.some((o) => o.itemName === opt.itemName)
+        ) {
+          targetName = opt.itemName;
+        }
+      }
+      await onDecrementSyrianItem(targetName);
     }
   };
 
@@ -394,38 +425,112 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
 
             <div className="divide-y divide-slate-100">
               {SYRIAN_SANDWICHES_MENU.map((opt) => {
-                const currentQty = studentOrders
-                  .filter((o) => o.itemName === opt.itemName)
-                  .reduce((sum, o) => sum + o.quantity, 0);
+                const isSandwich = opt.section === 'sandwiches';
+                const activeSpice = getSelectedSpiceForOption(opt);
+                const spicyName = formatSyrianItemWithSpice(opt.itemName, 'حار');
+                const spicyQty = isSandwich
+                  ? studentOrders
+                      .filter((o) => o.itemName === spicyName)
+                      .reduce((sum, o) => sum + o.quantity, 0)
+                  : 0;
+                const regularQty = isSandwich
+                  ? studentOrders
+                      .filter((o) => {
+                        const parsed = parseSyrianSpiceItemName(o.itemName);
+                        return (
+                          parsed.baseItemName === opt.itemName &&
+                          (parsed.spiceChoice === 'عادي' || parsed.spiceChoice === null)
+                        );
+                      })
+                      .reduce((sum, o) => sum + o.quantity, 0)
+                  : 0;
+                const currentQty = isSandwich
+                  ? activeSpice === 'حار'
+                    ? spicyQty
+                    : regularQty
+                  : studentOrders
+                      .filter((o) => o.itemName === opt.itemName)
+                      .reduce((sum, o) => sum + o.quantity, 0);
+                const breakdownSummary = [
+                  spicyQty > 0 ? `${spicyQty} حار` : '',
+                  regularQty > 0 ? `${regularQty} عادي` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' • ');
 
                 return (
                   <div
                     key={opt.id}
                     id={`syrian-opt-${opt.id}`}
-                    className="py-3.5 flex items-center justify-between gap-3"
+                    className="py-3.5 flex items-center justify-between gap-2 sm:grid sm:grid-cols-[1fr_auto_1fr] sm:items-center sm:gap-4"
                   >
-                    <div className="min-w-0">
-                      <div className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                    <div className="flex-1 min-w-0 sm:justify-self-start">
+                      <div className="text-sm sm:text-base font-bold text-slate-900 leading-snug">
                         {opt.itemName}
                       </div>
-                      <div className="text-xs font-mono tabular-nums text-slate-500 mt-0.5">
-                        {opt.unitPrice} ج.م
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono tabular-nums text-slate-500 mt-0.5">
+                        <span>{opt.unitPrice} ج.م</span>
+                        {isSandwich && breakdownSummary && (
+                          <span className="text-[11px] font-sans font-bold text-amber-700">
+                            ({breakdownSummary})
+                          </span>
+                        )}
                       </div>
                     </div>
 
-                    <div dir="ltr" className="flex items-center gap-2.5 shrink-0">
+                    {isSandwich ? (
+                      <div
+                        role="group"
+                        aria-label={`اختيار حار أو عادي لـ ${opt.itemName}`}
+                        className="flex items-center gap-1.5 shrink-0 sm:justify-self-center"
+                      >
+                        {SYRIAN_SPICE_CHOICES.map((spice) => {
+                          const isSelected = activeSpice === spice;
+                          const activeClass =
+                            spice === 'حار'
+                              ? 'bg-rose-600 text-white border-rose-500 ring-2 ring-rose-500/35 shadow-xs font-extrabold'
+                              : 'bg-emerald-600 text-white border-emerald-500 ring-2 ring-emerald-500/35 shadow-xs font-extrabold';
+                          return (
+                            <button
+                              key={spice}
+                              type="button"
+                              id={`syrian-spice-${opt.id}-${spice === 'حار' ? 'spicy' : 'regular'}`}
+                              aria-pressed={isSelected}
+                              disabled={isOrdersLocked}
+                              onClick={() => {
+                                setSelectedSpiceByOptId((prev) => ({
+                                  ...prev,
+                                  [opt.id]: spice,
+                                }));
+                              }}
+                              className={`min-w-[42px] sm:min-w-[54px] h-8 sm:h-9 px-2 sm:px-3 rounded-lg border text-xs sm:text-sm transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center ${
+                                isSelected
+                                  ? activeClass
+                                  : 'bg-slate-100 text-slate-500 border-slate-300 hover:bg-slate-200 font-bold'
+                              }`}
+                            >
+                              {spice}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="hidden sm:block" aria-hidden="true" />
+                    )}
+
+                    <div dir="ltr" className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 sm:justify-self-end">
                       <button
                         type="button"
-                        aria-label={`تقليل كمية ${opt.itemName}`}
+                        aria-label={`تقليل كمية ${opt.itemName} ${isSandwich ? activeSpice : ''}`.trim()}
                         disabled={isOrdersLocked || currentQty <= 0}
                         onClick={() => handleDecrementSyrianOption(opt)}
-                        className="w-10 h-10 rounded-xl border border-amber-400/45 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-lg font-bold transition-colors cursor-pointer"
+                        className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl border border-amber-400/45 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-lg font-bold transition-colors cursor-pointer"
                       >
                         −
                       </button>
 
                       <span
-                        className={`w-7 text-center font-mono tabular-nums text-sm font-extrabold ${
+                        className={`w-6 sm:w-7 text-center font-mono tabular-nums text-sm font-extrabold ${
                           currentQty > 0 ? 'text-amber-700' : 'text-slate-700'
                         }`}
                       >
@@ -434,10 +539,10 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
 
                       <button
                         type="button"
-                        aria-label={`زيادة كمية ${opt.itemName}`}
+                        aria-label={`زيادة كمية ${opt.itemName} ${isSandwich ? activeSpice : ''}`.trim()}
                         disabled={isOrdersLocked}
                         onClick={() => handleIncrementSyrianOption(opt)}
-                        className="w-10 h-10 rounded-xl border border-amber-400/45 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-lg font-bold transition-colors cursor-pointer"
+                        className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl border border-amber-400/45 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-lg font-bold transition-colors cursor-pointer"
                       >
                         +
                       </button>

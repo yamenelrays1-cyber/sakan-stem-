@@ -3,6 +3,7 @@ import {
   DEFAULT_HOUSE_JOIN_CODE,
   SESSION_STATUS_STEPS,
   SYRIAN_SANDWICHES_MENU,
+  SYRIAN_SPICE_CHOICES,
   type MasterAggregatedItem,
   type OrderCategory,
   type PaymentMethod,
@@ -12,6 +13,7 @@ import {
   type SessionStatus,
   type SupervisorStudentEditDraft,
   type SyrianMenuOption,
+  type SyrianSpiceChoice,
 } from '../types/orders.ts';
 import {
   sanitizeTextInput,
@@ -443,16 +445,61 @@ export function isArabicOnlyOrderText(raw: string): boolean {
   return arabicLetters.length >= 2;
 }
 
-export { SYRIAN_SANDWICHES_MENU, type SyrianMenuOption };
+export {
+  SYRIAN_SANDWICHES_MENU,
+  SYRIAN_SPICE_CHOICES,
+  type SyrianMenuOption,
+  type SyrianSpiceChoice,
+};
+
+const SYRIAN_SPICE_SUFFIX_REGEX = /\s*(?:\((حار|عادي)\)|[-–]\s*(حار|عادي))\s*$/;
 
 /**
- * Finds a Syrian Sandwiches menu option by its itemName or normalized Arabic key.
+ * Splits a Syrian item name into its base item name and optional spice choice ('حار' | 'عادي').
+ */
+export function parseSyrianSpiceItemName(rawItemName: string): {
+  baseItemName: string;
+  spiceChoice: SyrianSpiceChoice | null;
+} {
+  const trimmed = sanitizeTextInput(toEnglishDigits(rawItemName || '').trim(), 100);
+  if (!trimmed) {
+    return { baseItemName: '', spiceChoice: null };
+  }
+  const match = trimmed.match(SYRIAN_SPICE_SUFFIX_REGEX);
+  if (!match) {
+    return { baseItemName: trimmed, spiceChoice: null };
+  }
+  const matchedChoice = (match[1] || match[2]) as SyrianSpiceChoice | undefined;
+  const baseItemName = trimmed.slice(0, match.index).trim();
+  return {
+    baseItemName: baseItemName || trimmed,
+    spiceChoice: matchedChoice === 'حار' || matchedChoice === 'عادي' ? matchedChoice : null,
+  };
+}
+
+/**
+ * Formats an item name cleanly with its selected spice choice ('حار' or 'عادي').
+ */
+export function formatSyrianItemWithSpice(
+  rawItemName: string,
+  spiceChoice: SyrianSpiceChoice
+): string {
+  const { baseItemName } = parseSyrianSpiceItemName(rawItemName);
+  if (!baseItemName) return '';
+  return `${baseItemName} (${spiceChoice})`;
+}
+
+/**
+ * Finds a Syrian Sandwiches menu option by its itemName or normalized Arabic key,
+ * transparently stripping any '(حار)' or '(عادي)' spice suffix.
  */
 export function findSyrianMenuItem(rawItemName: string): SyrianMenuOption | undefined {
-  const norm = normalizeArabicItemName(rawItemName || '');
+  const { baseItemName } = parseSyrianSpiceItemName(rawItemName || '');
+  const candidate = baseItemName || (rawItemName || '').trim();
+  const norm = normalizeArabicItemName(candidate);
   if (!norm) return undefined;
   return SYRIAN_SANDWICHES_MENU.find(
-    (opt) => opt.itemName === rawItemName.trim() || normalizeArabicItemName(opt.itemName) === norm
+    (opt) => opt.itemName === candidate || normalizeArabicItemName(opt.itemName) === norm
   );
 }
 
@@ -602,7 +649,11 @@ export function validateOrderItemInput(
         error: 'من فضلك اختر من أصناف سندوتشات سوري المحددة فقط.',
       };
     }
-    itemName = matchedMenuOption.itemName;
+    const { spiceChoice } = parseSyrianSpiceItemName(itemName);
+    itemName =
+      matchedMenuOption.section === 'sandwiches' && spiceChoice
+        ? formatSyrianItemWithSpice(matchedMenuOption.itemName, spiceChoice)
+        : matchedMenuOption.itemName;
     unitPrice = matchedMenuOption.unitPrice;
   }
 
@@ -1155,5 +1206,66 @@ export function prepareOrdersForSupervisorSubmission(params: {
   };
 }
 
+/**
+ * Reconciles Supervisor master orders with a server poll response so cold or stale
+ * serverless containers (returning empty or older snapshots) can never cause the
+ * Supervisor list to flicker to 0 and back, while genuine updates and "مسح الكل"
+ * clear epochs still apply immediately.
+ */
+export function reconcileMasterOrdersFromServer(params: {
+  currentOrders: RoommateOrderItem[];
+  incomingOrders: RoommateOrderItem[];
+  incomingOrdersUpdatedAt: number;
+  lastSyncedUpdatedAt: number;
+  hasPersistedOrdersMutation: boolean;
+  effectiveClearEpochMs: number;
+  deletedOrderIds: ReadonlySet<string>;
+}): {
+  orders: RoommateOrderItem[];
+  nextSyncedUpdatedAt: number;
+  appliedServerList: boolean;
+} {
+  const currentFiltered = filterOrdersAfterClearEpoch(
+    params.currentOrders,
+    params.effectiveClearEpochMs
+  ).filter((o) => !params.deletedOrderIds.has(o.id));
 
+  const incomingFiltered = filterOrdersAfterClearEpoch(
+    params.incomingOrders,
+    params.effectiveClearEpochMs
+  ).filter((o) => !params.deletedOrderIds.has(o.id));
 
+  const incomingTs =
+    Number.isFinite(params.incomingOrdersUpdatedAt) && params.incomingOrdersUpdatedAt > 0
+      ? params.incomingOrdersUpdatedAt
+      : 0;
+  const lastSyncedTs =
+    Number.isFinite(params.lastSyncedUpdatedAt) && params.lastSyncedUpdatedAt > 0
+      ? params.lastSyncedUpdatedAt
+      : 0;
+
+  // 1. Cold or uninitialized server container returning [] without any persisted mutation/clear
+  if (!params.hasPersistedOrdersMutation && incomingFiltered.length === 0) {
+    return {
+      orders: currentFiltered,
+      nextSyncedUpdatedAt: Math.max(lastSyncedTs, params.effectiveClearEpochMs),
+      appliedServerList: false,
+    };
+  }
+
+  // 2. Older container snapshot behind what this client has already synced
+  if (incomingTs > 0 && lastSyncedTs > 0 && incomingTs < lastSyncedTs) {
+    return {
+      orders: currentFiltered,
+      nextSyncedUpdatedAt: lastSyncedTs,
+      appliedServerList: false,
+    };
+  }
+
+  // 3. Authoritative server list (initial non-empty sync, newer mutation, or genuine delete/clear)
+  return {
+    orders: incomingFiltered,
+    nextSyncedUpdatedAt: Math.max(lastSyncedTs, incomingTs, params.effectiveClearEpochMs),
+    appliedServerList: true,
+  };
+}

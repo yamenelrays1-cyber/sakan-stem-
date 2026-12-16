@@ -2,13 +2,19 @@ import React, { useState } from 'react';
 import {
   DORM_ROOMS,
   SYRIAN_SANDWICHES_MENU,
+  SYRIAN_SPICE_CHOICES,
   type PaymentMethod,
   type RoommateFinancialSummary,
   type SupervisorEditedItemDraft,
   type SupervisorStudentEditDraft,
 } from '../types/orders';
 import { toEnglishDigits } from '../utils/emailOtpService';
-import { compareOrderItemsBySectionAndPrice } from '../utils/orderAggregator';
+import {
+  compareOrderItemsBySectionAndPrice,
+  findSyrianMenuItem,
+  formatSyrianItemWithSpice,
+  parseSyrianSpiceItemName,
+} from '../utils/orderAggregator';
 
 interface SupervisorEditStudentModalProps {
   summary: RoommateFinancialSummary;
@@ -80,10 +86,15 @@ export const SupervisorEditStudentModal: React.FC<SupervisorEditStudentModalProp
 
   const handleAddItem = () => {
     const defaultItem = SYRIAN_SANDWICHES_MENU[0];
+    const defaultName = defaultItem
+      ? defaultItem.section === 'sandwiches'
+        ? formatSyrianItemWithSpice(defaultItem.itemName, 'عادي')
+        : defaultItem.itemName
+      : formatSyrianItemWithSpice('بطاطس وسط', 'عادي');
     setItems((prev) => [
       ...prev,
       {
-        itemName: defaultItem ? defaultItem.itemName : 'بطاطس وسط',
+        itemName: defaultName,
         quantity: 1,
         unitPrice: defaultItem ? defaultItem.unitPrice : 30,
       },
@@ -216,35 +227,78 @@ export const SupervisorEditStudentModal: React.FC<SupervisorEditStudentModalProp
           </div>
 
           <div className="space-y-2 max-h-60 overflow-y-auto p-2.5 rounded-xl bg-slate-50 border border-slate-200/80">
-            {items.map((item, idx) => (
+            {items.map((item, idx) => {
+              const matchedMenu = findSyrianMenuItem(item.itemName);
+              const { baseItemName, spiceChoice } = parseSyrianSpiceItemName(item.itemName);
+              const showSpiceToggle = matchedMenu?.section !== 'sauces_extras';
+
+              return (
               <div
                 key={item.id || `new_${idx}`}
                 className="p-2.5 rounded-xl bg-white border border-slate-200 flex flex-col sm:flex-row sm:items-center gap-2"
               >
                 <div className="flex-1 space-y-1">
-                  <input
-                    type="text"
-                    aria-label={`اسم الصنف رقم ${idx + 1}`}
-                    value={item.itemName}
-                    onChange={(e) => handleUpdateItem(idx, { itemName: e.target.value })}
-                    placeholder="اسم الصنف..."
-                    className="w-full h-9 px-2.5 text-xs font-bold bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none"
-                  />
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      aria-label={`اسم الصنف رقم ${idx + 1}`}
+                      value={item.itemName}
+                      onChange={(e) => handleUpdateItem(idx, { itemName: e.target.value })}
+                      placeholder="اسم الصنف..."
+                      className="flex-1 min-w-0 h-9 px-2.5 text-xs font-bold bg-slate-50 border border-slate-300 rounded-lg text-slate-900 focus:outline-none"
+                    />
+                    {showSpiceToggle && (
+                      <div
+                        role="group"
+                        aria-label={`اختيار حار أو عادي للصنف رقم ${idx + 1}`}
+                        className="flex items-center gap-1 shrink-0"
+                      >
+                        {SYRIAN_SPICE_CHOICES.map((spice) => {
+                          const isSelected = spiceChoice === spice;
+                          const activeClass =
+                            spice === 'حار'
+                              ? 'bg-rose-600 text-white border-rose-500 ring-2 ring-rose-500/35 font-extrabold'
+                              : 'bg-emerald-600 text-white border-emerald-500 ring-2 ring-emerald-500/35 font-extrabold';
+                          return (
+                            <button
+                              key={spice}
+                              type="button"
+                              id={`supervisor-edit-spice-${idx}-${spice === 'حار' ? 'spicy' : 'regular'}`}
+                              aria-pressed={isSelected}
+                              onClick={() => {
+                                if (!baseItemName) return;
+                                handleUpdateItem(idx, {
+                                  itemName: formatSyrianItemWithSpice(item.itemName, spice),
+                                });
+                              }}
+                              className={`min-w-[42px] h-9 px-2 rounded-lg border text-xs transition-all cursor-pointer flex items-center justify-center ${
+                                isSelected
+                                  ? activeClass
+                                  : 'bg-slate-100 text-slate-500 border-slate-300 hover:bg-slate-200 font-bold'
+                              }`}
+                            >
+                              {spice}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                   {isSyrianMenuEnabled && (
                     <select
                       aria-label={`اختيار من قائمة السوري للصنف رقم ${idx + 1}`}
-                      value={
-                        SYRIAN_SANDWICHES_MENU.some((m) => m.itemName === item.itemName)
-                          ? item.itemName
-                          : ''
-                      }
+                      value={matchedMenu?.itemName || ''}
                       onChange={(e) => {
                         const matched = SYRIAN_SANDWICHES_MENU.find(
                           (m) => m.itemName === e.target.value
                         );
                         if (matched) {
+                          const nextName =
+                            matched.section === 'sandwiches'
+                              ? formatSyrianItemWithSpice(matched.itemName, spiceChoice || 'عادي')
+                              : matched.itemName;
                           handleUpdateItem(idx, {
-                            itemName: matched.itemName,
+                            itemName: nextName,
                             unitPrice: matched.unitPrice,
                           });
                         }
@@ -300,7 +354,8 @@ export const SupervisorEditStudentModal: React.FC<SupervisorEditStudentModalProp
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
 

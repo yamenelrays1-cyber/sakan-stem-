@@ -3,6 +3,10 @@ import {
   handleCreateOrderRequest,
   handleGetOrdersRequest,
 } from '../../src/server/ordersHandler.ts';
+import {
+  pullSharedSnapshotToDisk,
+  pushDiskSnapshotToSharedKv,
+} from '../../src/server/sharedKvStore.ts';
 
 interface ServerlessRequest {
   method?: string;
@@ -38,6 +42,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
   }
 
   if (req.method === 'GET') {
+    await pullSharedSnapshotToDisk();
     const result = handleGetOrdersRequest({
       query: req.query || {},
       headers: req.headers,
@@ -48,10 +53,14 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
 
   if (req.method === 'POST') {
     try {
+      await pullSharedSnapshotToDisk();
       const result = handleCreateOrderRequest({
         body: parseBody(req.body),
         headers: req.headers,
       });
+      if (result.status >= 200 && result.status < 300) {
+        await pushDiskSnapshotToSharedKv();
+      }
       res.status(result.status).json(result.body);
     } catch {
       res.status(400).json({ error: 'بيانات الطلب غير صالحة.' });

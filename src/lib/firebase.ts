@@ -244,6 +244,7 @@ export function subscribeToHouseSessionRealtime(params: {
     deliveryFee: number;
     isDeliveryEnabled: boolean;
     isSyrianMenuEnabled: boolean;
+    updatedAtMs: number;
   }) => void;
   onItemsUpdate: (items: RoommateOrderItem[]) => void;
 }): Unsubscribe {
@@ -260,11 +261,16 @@ export function subscribeToHouseSessionRealtime(params: {
       const rawStatus = d.status as string;
       const status: SessionStatus =
         rawStatus === 'sent' || rawStatus === 'arrived' ? rawStatus : 'open';
+      const updatedAtMs =
+        d.updatedAt && typeof d.updatedAt.toMillis === 'function'
+          ? d.updatedAt.toMillis()
+          : 0;
       params.onSessionUpdate({
         status,
         deliveryFee: typeof d.deliveryFee === 'number' ? d.deliveryFee : 5,
         isDeliveryEnabled: Boolean(d.isDeliveryEnabled),
         isSyrianMenuEnabled: Boolean(d.isSyrianMenuEnabled),
+        updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
       });
     },
     (error) => {

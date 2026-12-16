@@ -82,6 +82,8 @@ const sseClients = new Set<express.Response>();
 function broadcastOrdersUpdate(eventType: OrderBroadcastEventType, state: PersistedAppState) {
   const payload = `data: ${JSON.stringify({
     type: eventType,
+    ordersUpdatedAt: state.ordersUpdatedAt,
+    hasPersistedOrdersMutation: state.hasPersistedOrdersMutation,
     sessionStatus: state.sessionStatus,
     isOrdersLocked: state.isOrdersLocked,
     sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
@@ -167,6 +169,8 @@ async function startServer() {
     res.write(
       `data: ${JSON.stringify({
         type: 'connected',
+        ordersUpdatedAt: state.ordersUpdatedAt,
+        hasPersistedOrdersMutation: state.hasPersistedOrdersMutation,
         sessionStatus: state.sessionStatus,
         isOrdersLocked: state.isOrdersLocked,
         sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,

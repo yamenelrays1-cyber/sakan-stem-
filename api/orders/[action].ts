@@ -9,6 +9,10 @@ import {
   handleOrderActionRequest,
   handlePatchOrderRequest,
 } from '../../src/server/ordersHandler.ts';
+import {
+  pullSharedSnapshotToDisk,
+  pushDiskSnapshotToSharedKv,
+} from '../../src/server/sharedKvStore.ts';
 
 interface ServerlessRequest {
   method?: string;
@@ -58,13 +62,16 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
   const action = resolveActionParam(req);
 
   if (req.method === 'GET' && action === 'stream') {
+    await pullSharedSnapshotToDisk();
     const state = loadFullAppState();
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store, no-cache');
     res.setHeader('Connection', 'keep-alive');
     const payload =
-      `retry: 5000\ndata: ${JSON.stringify({
+      `retry: 15000\ndata: ${JSON.stringify({
         type: 'connected',
+        ordersUpdatedAt: state.ordersUpdatedAt,
+        hasPersistedOrdersMutation: state.hasPersistedOrdersMutation,
         sessionStatus: state.sessionStatus,
         isOrdersLocked: state.isOrdersLocked,
         sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
@@ -83,11 +90,15 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
 
   if (req.method === 'PATCH') {
     try {
+      await pullSharedSnapshotToDisk();
       const result = handlePatchOrderRequest({
         id: action,
         body: parseBody(req.body),
         headers: req.headers,
       });
+      if (result.status >= 200 && result.status < 300) {
+        await pushDiskSnapshotToSharedKv();
+      }
       res.status(result.status).json(result.body);
     } catch {
       res.status(400).json({ error: 'بيانات التعديل غير صالحة.' });
@@ -102,18 +113,23 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
     } catch {
       body = {};
     }
+    await pullSharedSnapshotToDisk();
     const result = handleDeleteOrderRequest({
       id: action,
       query: req.query || {},
       body,
       headers: req.headers,
     });
+    if (result.status >= 200 && result.status < 300) {
+      await pushDiskSnapshotToSharedKv();
+    }
     res.status(result.status).json(result.body);
     return;
   }
 
   if (req.method === 'POST') {
     try {
+      await pullSharedSnapshotToDisk();
       const body = parseBody(req.body);
       if (Array.isArray(body.subscriptions)) {
         mergeIncomingSubscriptionsList(body.subscriptions);
@@ -134,6 +150,10 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
           },
         },
       });
+
+      if (result.status >= 200 && result.status < 300) {
+        await pushDiskSnapshotToSharedKv();
+      }
 
       if (pushPromise) {
         await Promise.race([

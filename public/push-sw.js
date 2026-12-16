@@ -1,6 +1,6 @@
 // Full PWA Offline Caching + Web Push Service Worker for Sakan Orders
 
-const CACHE_NAME = 'sakan-pwa-ui-cache-v17';
+const CACHE_NAME = 'sakan-pwa-ui-cache-v18';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
