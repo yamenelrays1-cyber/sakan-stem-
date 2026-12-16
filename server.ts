@@ -84,6 +84,7 @@ function broadcastOrdersUpdate(eventType: OrderBroadcastEventType, state: Persis
     type: eventType,
     sessionStatus: state.sessionStatus,
     isOrdersLocked: state.isOrdersLocked,
+    sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
     isDeliveryEnabled: state.isDeliveryEnabled,
     deliveryFee: state.deliveryFee,
     deliveryUpdatedAt: state.deliveryUpdatedAt,
@@ -168,6 +169,7 @@ async function startServer() {
         type: 'connected',
         sessionStatus: state.sessionStatus,
         isOrdersLocked: state.isOrdersLocked,
+        sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
         isDeliveryEnabled: state.isDeliveryEnabled,
         deliveryFee: state.deliveryFee,
         deliveryUpdatedAt: state.deliveryUpdatedAt,
@@ -576,12 +578,23 @@ async function startServer() {
   });
 
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: 'spa',
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: { middlewareMode: true, hmr: false, ws: false },
+        appType: 'spa',
+      })
+    );
+    vitePromise.catch((err) => {
+      console.error('Failed to initialize Vite dev middleware:', err);
     });
-    app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     app.use(
       express.static(distPath, {
@@ -606,10 +619,13 @@ async function startServer() {
     });
   }
 
-  const PORT = isProd ? Number(process.env.PORT) || 3000 : 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Server failed to start:', err);
+  process.exit(1);
+});

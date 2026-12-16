@@ -67,6 +67,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
         type: 'connected',
         sessionStatus: state.sessionStatus,
         isOrdersLocked: state.isOrdersLocked,
+        sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
         isDeliveryEnabled: state.isDeliveryEnabled,
         deliveryFee: state.deliveryFee,
         deliveryUpdatedAt: state.deliveryUpdatedAt,
@@ -135,7 +136,10 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       });
 
       if (pushPromise) {
-        await pushPromise;
+        await Promise.race([
+          pushPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+        ]);
       }
 
       if (result.status === 200 && (action === 'lock' || action === 'session-status')) {

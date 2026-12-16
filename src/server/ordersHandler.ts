@@ -85,6 +85,7 @@ function buildPublicStateSlice(state: PersistedAppState) {
   return {
     sessionStatus: state.sessionStatus,
     isOrdersLocked: state.isOrdersLocked,
+    sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
     isDeliveryEnabled: state.isDeliveryEnabled,
     deliveryFee: state.deliveryFee,
     deliveryUpdatedAt: state.deliveryUpdatedAt,
@@ -563,39 +564,101 @@ export function handleOrderActionRequest(params: {
     }
 
     case 'lock': {
+      const requestedUpdatedAt = Number(body.updatedAtMs);
+      if (
+        Number.isFinite(requestedUpdatedAt) &&
+        requestedUpdatedAt > 0 &&
+        state.sessionStatusUpdatedAt > 0 &&
+        requestedUpdatedAt < state.sessionStatusUpdatedAt
+      ) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            isOrdersLocked: state.isOrdersLocked,
+            sessionStatus: state.sessionStatus,
+            sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
+          },
+        };
+      }
       const nextLocked = Boolean(body.locked);
       const nextStatus: SessionStatus = nextLocked ? 'sent' : 'open';
+      const nextUpdatedAt = Math.max(
+        Date.now(),
+        Number.isFinite(requestedUpdatedAt) ? requestedUpdatedAt : 0,
+        state.sessionStatusUpdatedAt
+      );
       const excludeEndpoint =
         typeof body.excludeEndpoint === 'string' ? body.excludeEndpoint : undefined;
-      savePersistedLockState(nextLocked, runtimeDir);
-      savePersistedSessionStatus(nextStatus, runtimeDir);
+      savePersistedLockState(nextLocked, runtimeDir, nextUpdatedAt);
+      savePersistedSessionStatus(nextStatus, runtimeDir, nextUpdatedAt);
       const nextState: PersistedAppState = {
         ...state,
         isOrdersLocked: nextLocked,
         sessionStatus: nextStatus,
+        sessionStatusUpdatedAt: nextUpdatedAt,
       };
       params.options?.onBroadcast?.('lock:changed', nextState);
       params.options?.onBroadcastPush?.(nextLocked, excludeEndpoint, nextStatus);
-      return { status: 200, body: { ok: true, isOrdersLocked: nextLocked, sessionStatus: nextStatus } };
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          isOrdersLocked: nextLocked,
+          sessionStatus: nextStatus,
+          sessionStatusUpdatedAt: nextUpdatedAt,
+        },
+      };
     }
 
     case 'session-status': {
+      const requestedUpdatedAt = Number(body.updatedAtMs);
+      if (
+        Number.isFinite(requestedUpdatedAt) &&
+        requestedUpdatedAt > 0 &&
+        state.sessionStatusUpdatedAt > 0 &&
+        requestedUpdatedAt < state.sessionStatusUpdatedAt
+      ) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            sessionStatus: state.sessionStatus,
+            isOrdersLocked: state.isOrdersLocked,
+            sessionStatusUpdatedAt: state.sessionStatusUpdatedAt,
+          },
+        };
+      }
       const rawStatus = String(body.status || 'open');
       const nextStatus: SessionStatus =
         rawStatus === 'sent' || rawStatus === 'arrived' ? rawStatus : 'open';
       const nextLocked = nextStatus !== 'open';
+      const nextUpdatedAt = Math.max(
+        Date.now(),
+        Number.isFinite(requestedUpdatedAt) ? requestedUpdatedAt : 0,
+        state.sessionStatusUpdatedAt
+      );
       const excludeEndpoint =
         typeof body.excludeEndpoint === 'string' ? body.excludeEndpoint : undefined;
-      savePersistedSessionStatus(nextStatus, runtimeDir);
-      savePersistedLockState(nextLocked, runtimeDir);
+      savePersistedSessionStatus(nextStatus, runtimeDir, nextUpdatedAt);
+      savePersistedLockState(nextLocked, runtimeDir, nextUpdatedAt);
       const nextState: PersistedAppState = {
         ...state,
         sessionStatus: nextStatus,
         isOrdersLocked: nextLocked,
+        sessionStatusUpdatedAt: nextUpdatedAt,
       };
       params.options?.onBroadcast?.('session_status:changed', nextState);
       params.options?.onBroadcastPush?.(nextLocked, excludeEndpoint, nextStatus);
-      return { status: 200, body: { ok: true, sessionStatus: nextStatus, isOrdersLocked: nextLocked } };
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          sessionStatus: nextStatus,
+          isOrdersLocked: nextLocked,
+          sessionStatusUpdatedAt: nextUpdatedAt,
+        },
+      };
     }
 
     case 'delivery': {
@@ -652,14 +715,15 @@ export function handleOrderActionRequest(params: {
     case 'clear': {
       const nextClearedAtMs = Math.max(Date.now(), Number(body.clearedAtMs) || 0);
       savePersistedOrders([], runtimeDir);
-      savePersistedSessionStatus('open', runtimeDir);
-      savePersistedLockState(false, runtimeDir);
+      savePersistedSessionStatus('open', runtimeDir, nextClearedAtMs);
+      savePersistedLockState(false, runtimeDir, nextClearedAtMs);
       savePersistedClearEpoch(nextClearedAtMs, runtimeDir);
       const nextState: PersistedAppState = {
         ...state,
         orders: [],
         sessionStatus: 'open',
         isOrdersLocked: false,
+        sessionStatusUpdatedAt: nextClearedAtMs,
         lastClearedAtMs: nextClearedAtMs,
       };
       params.options?.onBroadcast?.('orders:cleared', nextState);
@@ -669,6 +733,7 @@ export function handleOrderActionRequest(params: {
           ok: true,
           sessionStatus: 'open',
           isOrdersLocked: false,
+          sessionStatusUpdatedAt: nextClearedAtMs,
           lastClearedAtMs: nextClearedAtMs,
         },
       };

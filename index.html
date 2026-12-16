@@ -6,8 +6,8 @@
     <script>
       (function () {
         try {
-          if (localStorage.getItem('sakan_pwa_cache_v39') !== '1') {
-            localStorage.setItem('sakan_pwa_cache_v39', '1');
+          if (localStorage.getItem('sakan_pwa_cache_v40') !== '1') {
+            localStorage.setItem('sakan_pwa_cache_v40', '1');
             var hadStaleCacheOrSw = false;
             if ('caches' in window) {
               caches.keys().then(function (keys) {
@@ -31,7 +31,7 @@
             }).catch(function () {});
           }
           navigator.serviceWorker
-            .register('/push-sw.js?v=39', { scope: '/', updateViaCache: 'none' })
+            .register('/push-sw.js?v=40', { scope: '/', updateViaCache: 'none' })
             .then(function (reg) {
               reg.update().catch(function () {});
             })

@@ -1319,10 +1319,32 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
   });
   assert.equal(lockedStudentPatch.status, 403);
 
+  // Supervisor monotonic updatedAtMs prevents stale out-of-order lock/unlock requests from reverting state
+  const lockNewTs = Date.now() + 10_000;
+  const unlockToggle = handleOrderActionRequest({
+    action: 'lock',
+    body: { locked: false, updatedAtMs: lockNewTs },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(unlockToggle.status, 200);
+  assert.equal(unlockToggle.body.isOrdersLocked, false);
+  assert.equal(unlockToggle.body.sessionStatus, 'open');
+
+  const staleLockEcho = handleOrderActionRequest({
+    action: 'lock',
+    body: { locked: true, updatedAtMs: lockNewTs - 5_000 },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(staleLockEcho.status, 200);
+  assert.equal(staleLockEcho.body.isOrdersLocked, false);
+  assert.equal(staleLockEcho.body.sessionStatus, 'open');
+
   // Supervisor can still clear orders cleanly
   const authClear = handleOrderActionRequest({
     action: 'clear',
-    body: { clearedAtMs: Date.now() },
+    body: { clearedAtMs: Date.now() + 20_000 },
     headers: supervisorAuthHeaders,
     options: opts,
   });

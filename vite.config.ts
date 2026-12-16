@@ -18,7 +18,7 @@ const FALLBACK_FIREBASE_CONFIG = {
   recaptchaSiteKey: '',
 };
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode, command }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const emailJsServiceId =
     (env.VITE_EMAILJS_SERVICE_ID || env.EMAILJS_SERVICE_ID || '').trim() || 'service_740ewfp';
@@ -54,50 +54,54 @@ export default defineConfig(({ mode }) => {
       },
       react(),
       tailwindcss(),
-      VitePWA({
-        registerType: 'autoUpdate',
-        injectRegister: false,
-        includeAssets: ['icon.svg', 'sakan-icon-192.png', 'sakan-icon-512.png'],
-        manifest: false, // Uses /public/manifest.webmanifest
-        workbox: {
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          runtimeCaching: [
-            {
-              urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'google-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
+      ...(command === 'build'
+        ? [
+            VitePWA({
+              registerType: 'autoUpdate',
+              injectRegister: false,
+              includeAssets: ['icon.svg', 'sakan-icon-192.png', 'sakan-icon-512.png'],
+              manifest: false, // Uses /public/manifest.webmanifest
+              workbox: {
+                maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+                globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+                runtimeCaching: [
+                  {
+                    urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
+                    handler: 'CacheFirst',
+                    options: {
+                      cacheName: 'google-fonts-cache',
+                      expiration: {
+                        maxEntries: 10,
+                        maxAgeSeconds: 60 * 60 * 24 * 365,
+                      },
+                      cacheableResponse: {
+                        statuses: [0, 200],
+                      },
+                    },
+                  },
+                  {
+                    urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
+                    handler: 'CacheFirst',
+                    options: {
+                      cacheName: 'gstatic-fonts-cache',
+                      expiration: {
+                        maxEntries: 10,
+                        maxAgeSeconds: 60 * 60 * 24 * 365,
+                      },
+                      cacheableResponse: {
+                        statuses: [0, 200],
+                      },
+                    },
+                  },
+                ],
               },
-            },
-            {
-              urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'gstatic-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
+              devOptions: {
+                enabled: false,
+                type: 'module',
               },
-            },
-          ],
-        },
-        devOptions: {
-          enabled: false,
-          type: 'module',
-        },
-      }),
+            }),
+          ]
+        : []),
     ],
     resolve: {
       alias: {

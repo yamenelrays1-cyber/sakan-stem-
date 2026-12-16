@@ -17,6 +17,7 @@ export interface PersistedAppState {
   orders: RoommateOrderItem[];
   sessionStatus: SessionStatus;
   isOrdersLocked: boolean;
+  sessionStatusUpdatedAt: number;
   isDeliveryEnabled: boolean;
   deliveryFee: number;
   deliveryUpdatedAt: number;
@@ -72,25 +73,54 @@ export function savePersistedOrders(orders: RoommateOrderItem[], runtimeDir?: st
   writeJson(getPaths(runtimeDir).orders, orders);
 }
 
-export function loadPersistedSessionStatus(runtimeDir?: string): SessionStatus {
-  const parsed = readJson<{ status?: unknown }>(getPaths(runtimeDir).sessionStatus, {});
-  if (parsed?.status === 'sent' || parsed?.status === 'arrived') {
-    return parsed.status;
-  }
-  return 'open';
+export function loadPersistedSessionStatusRecord(runtimeDir?: string): {
+  status: SessionStatus;
+  updatedAt: number;
+} {
+  const parsed = readJson<{ status?: unknown; updatedAt?: unknown }>(
+    getPaths(runtimeDir).sessionStatus,
+    {}
+  );
+  const status: SessionStatus =
+    parsed?.status === 'sent' || parsed?.status === 'arrived' ? parsed.status : 'open';
+  const updatedAt = Number.isFinite(Number(parsed?.updatedAt)) ? Number(parsed.updatedAt) : 0;
+  return { status, updatedAt };
 }
 
-export function savePersistedSessionStatus(status: SessionStatus, runtimeDir?: string): void {
-  writeJson(getPaths(runtimeDir).sessionStatus, { status });
+export function loadPersistedSessionStatus(runtimeDir?: string): SessionStatus {
+  return loadPersistedSessionStatusRecord(runtimeDir).status;
+}
+
+export function savePersistedSessionStatus(
+  status: SessionStatus,
+  runtimeDir?: string,
+  updatedAt: number = Date.now()
+): void {
+  writeJson(getPaths(runtimeDir).sessionStatus, { status, updatedAt });
+}
+
+export function loadPersistedLockRecord(runtimeDir?: string): {
+  locked: boolean;
+  updatedAt: number;
+} {
+  const parsed = readJson<{ locked?: unknown; updatedAt?: unknown }>(
+    getPaths(runtimeDir).lock,
+    {}
+  );
+  const updatedAt = Number.isFinite(Number(parsed?.updatedAt)) ? Number(parsed.updatedAt) : 0;
+  return { locked: Boolean(parsed?.locked), updatedAt };
 }
 
 export function loadPersistedLockState(runtimeDir?: string): boolean {
-  const parsed = readJson<{ locked?: unknown }>(getPaths(runtimeDir).lock, {});
-  return Boolean(parsed?.locked);
+  return loadPersistedLockRecord(runtimeDir).locked;
 }
 
-export function savePersistedLockState(locked: boolean, runtimeDir?: string): void {
-  writeJson(getPaths(runtimeDir).lock, { locked });
+export function savePersistedLockState(
+  locked: boolean,
+  runtimeDir?: string,
+  updatedAt: number = Date.now()
+): void {
+  writeJson(getPaths(runtimeDir).lock, { locked, updatedAt });
 }
 
 export function loadPersistedDeliveryState(runtimeDir?: string): {
@@ -151,14 +181,18 @@ export function savePersistedClearEpoch(clearedAtMs: number, runtimeDir?: string
 }
 
 export function loadFullAppState(runtimeDir?: string): PersistedAppState {
-  const sessionStatus = loadPersistedSessionStatus(runtimeDir);
-  const isOrdersLocked = sessionStatus !== 'open' ? true : loadPersistedLockState(runtimeDir);
+  const statusRec = loadPersistedSessionStatusRecord(runtimeDir);
+  const lockRec = loadPersistedLockRecord(runtimeDir);
+  const sessionStatus = statusRec.status;
+  const isOrdersLocked = sessionStatus !== 'open' ? true : lockRec.locked;
+  const sessionStatusUpdatedAt = Math.max(statusRec.updatedAt, lockRec.updatedAt);
   const delivery = loadPersistedDeliveryState(runtimeDir);
   const syrian = loadPersistedSyrianMenuState(runtimeDir);
   return {
     orders: loadPersistedOrders(runtimeDir),
     sessionStatus,
     isOrdersLocked,
+    sessionStatusUpdatedAt,
     isDeliveryEnabled: delivery.enabled,
     deliveryFee: delivery.fee,
     deliveryUpdatedAt: delivery.updatedAt,

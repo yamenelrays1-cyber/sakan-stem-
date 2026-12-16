@@ -442,6 +442,19 @@ export default function App() {
       return 0;
     }
   })());
+  const lastLocalLockWriteMsRef = useRef<number>(0);
+  const lastLockUpdatedAtMsRef = useRef<number>((() => {
+    try {
+      const v = Number(localStorage.getItem('sakan_session_status_updated_at_v1'));
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    } catch {
+      return 0;
+    }
+  })());
+  const sessionStatusRef = useRef<SessionStatus>(sessionStatus);
+  sessionStatusRef.current = sessionStatus;
+  const isOrdersLockedRef = useRef<boolean>(isOrdersLocked);
+  isOrdersLockedRef.current = isOrdersLocked;
   const editionRef = useRef<AppEdition>(edition);
   editionRef.current = edition;
   const deliveryFeeRef = useRef<number>(deliveryFee);
@@ -584,9 +597,33 @@ export default function App() {
   };
 
   const applyIncomingLockState = useCallback(
-    (nextLocked: boolean, forceNotify = false, fromPushSw = false) => {
+    (
+      nextLocked: boolean,
+      forceNotify = false,
+      fromPushSw = false,
+      incomingUpdatedAtMs: number = 0
+    ) => {
+      if (
+        !fromPushSw &&
+        !shouldApplyRemoteToggleUpdate({
+          incomingUpdatedAtMs,
+          lastKnownUpdatedAtMs: lastLockUpdatedAtMsRef.current,
+          lastLocalWriteMs: lastLocalLockWriteMsRef.current,
+        })
+      ) {
+        return;
+      }
+      if (incomingUpdatedAtMs > lastLockUpdatedAtMsRef.current) {
+        lastLockUpdatedAtMsRef.current = incomingUpdatedAtMs;
+        try {
+          localStorage.setItem('sakan_session_status_updated_at_v1', String(incomingUpdatedAtMs));
+        } catch {
+          // ignore
+        }
+      }
       const prevLocked = lastKnownLockRef.current;
       lastKnownLockRef.current = nextLocked;
+      isOrdersLockedRef.current = nextLocked;
       setIsOrdersLocked(nextLocked);
 
       if (
@@ -603,12 +640,37 @@ export default function App() {
   );
 
   const applyIncomingSessionStatus = useCallback(
-    (nextStatus: SessionStatus, forceNotify = false, fromPushSw = false) => {
+    (
+      nextStatus: SessionStatus,
+      forceNotify = false,
+      fromPushSw = false,
+      incomingUpdatedAtMs: number = 0
+    ) => {
+      if (
+        !fromPushSw &&
+        !shouldApplyRemoteToggleUpdate({
+          incomingUpdatedAtMs,
+          lastKnownUpdatedAtMs: lastLockUpdatedAtMsRef.current,
+          lastLocalWriteMs: lastLocalLockWriteMsRef.current,
+        })
+      ) {
+        return;
+      }
+      if (incomingUpdatedAtMs > lastLockUpdatedAtMsRef.current) {
+        lastLockUpdatedAtMsRef.current = incomingUpdatedAtMs;
+        try {
+          localStorage.setItem('sakan_session_status_updated_at_v1', String(incomingUpdatedAtMs));
+        } catch {
+          // ignore
+        }
+      }
       const prevStatus = lastKnownSessionStatusRef.current;
       lastKnownSessionStatusRef.current = nextStatus;
+      sessionStatusRef.current = nextStatus;
       setSessionStatus(nextStatus);
       const lockedByStatus = nextStatus !== 'open';
       lastKnownLockRef.current = lockedByStatus;
+      isOrdersLockedRef.current = lockedByStatus;
       setIsOrdersLocked(lockedByStatus);
 
       if (
@@ -953,14 +1015,16 @@ export default function App() {
             setMyStudentOrders((prev) => filterOrdersAfterClearEpoch(prev, effectiveEpoch));
           }
         }
+        const incomingLockTs =
+          typeof data.sessionStatusUpdatedAt === 'number' ? data.sessionStatusUpdatedAt : 0;
         if (
           data.sessionStatus === 'open' ||
           data.sessionStatus === 'sent' ||
           data.sessionStatus === 'arrived'
         ) {
-          applyIncomingSessionStatus(data.sessionStatus);
+          applyIncomingSessionStatus(data.sessionStatus, false, false, incomingLockTs);
         } else if (typeof data.isOrdersLocked === 'boolean') {
-          applyIncomingLockState(data.isOrdersLocked);
+          applyIncomingLockState(data.isOrdersLocked, false, false, incomingLockTs);
         }
         if (typeof data.isDeliveryEnabled === 'boolean') {
           applyIncomingDeliveryState(
@@ -1018,14 +1082,16 @@ export default function App() {
             )
           );
         }
+        const incomingLockTs =
+          typeof data.sessionStatusUpdatedAt === 'number' ? data.sessionStatusUpdatedAt : 0;
         if (
           data.sessionStatus === 'open' ||
           data.sessionStatus === 'sent' ||
           data.sessionStatus === 'arrived'
         ) {
-          applyIncomingSessionStatus(data.sessionStatus);
+          applyIncomingSessionStatus(data.sessionStatus, false, false, incomingLockTs);
         } else if (typeof data.isOrdersLocked === 'boolean') {
-          applyIncomingLockState(data.isOrdersLocked);
+          applyIncomingLockState(data.isOrdersLocked, false, false, incomingLockTs);
         }
         if (typeof data.isDeliveryEnabled === 'boolean') {
           applyIncomingDeliveryState(
@@ -1088,6 +1154,7 @@ export default function App() {
           type?: string;
           sessionStatus?: SessionStatus;
           isOrdersLocked?: boolean;
+          sessionStatusUpdatedAt?: number;
           isDeliveryEnabled?: boolean;
           deliveryFee?: number;
           deliveryUpdatedAt?: number;
@@ -1098,6 +1165,8 @@ export default function App() {
         if (typeof parsed.lastClearedAtMs === 'number' && parsed.lastClearedAtMs > 0) {
           applyClearEpoch(parsed.lastClearedAtMs);
         }
+        const incomingLockTs =
+          typeof parsed.sessionStatusUpdatedAt === 'number' ? parsed.sessionStatusUpdatedAt : 0;
         if (
           parsed.sessionStatus === 'open' ||
           parsed.sessionStatus === 'sent' ||
@@ -1105,12 +1174,16 @@ export default function App() {
         ) {
           applyIncomingSessionStatus(
             parsed.sessionStatus,
-            parsed.type === 'session_status:changed'
+            parsed.type === 'session_status:changed',
+            false,
+            incomingLockTs
           );
         } else if (typeof parsed.isOrdersLocked === 'boolean') {
           applyIncomingLockState(
             parsed.isOrdersLocked,
-            parsed.type === 'lock:changed'
+            parsed.type === 'lock:changed',
+            false,
+            incomingLockTs
           );
         }
         if (typeof parsed.isDeliveryEnabled === 'boolean') {
@@ -1126,12 +1199,18 @@ export default function App() {
             typeof parsed.syrianMenuUpdatedAt === 'number' ? parsed.syrianMenuUpdatedAt : 0
           );
         }
+        if (
+          parsed.type === 'connected' ||
+          parsed.type === 'orders:updated' ||
+          parsed.type === 'orders:cleared'
+        ) {
+          void fetchMyPhoneOrders();
+          if (isMasterUnlocked && supervisorTokenRef.current) {
+            void fetchMasterOrders();
+          }
+        }
       } catch {
         // ignore parse errors
-      }
-      void fetchMyPhoneOrders();
-      if (isMasterUnlocked && supervisorTokenRef.current) {
-        void fetchMasterOrders();
       }
     };
     return () => {
@@ -2189,18 +2268,28 @@ export default function App() {
 
   // Supervisor single-button status cycle: مفتوح -> اتبعت -> وصل -> مفتوح
   const handleAdvanceSessionStatus = async () => {
-    await ensureNotificationPermission(handleSubscribedPush).then((perm) =>
-      setNotificationPermission(perm)
-    );
-    const nextStatus = getNextSessionStatus(sessionStatus);
+    const nextStatus = getNextSessionStatus(sessionStatusRef.current);
     const nextLocked = nextStatus !== 'open';
+    const nowMs = Math.max(Date.now(), lastLockUpdatedAtMsRef.current + 1);
+    lastLocalLockWriteMsRef.current = nowMs;
+    lastLockUpdatedAtMsRef.current = nowMs;
     initialSyncSettledRef.current = true;
     lastKnownSessionStatusRef.current = nextStatus;
     lastKnownLockRef.current = nextLocked;
+    sessionStatusRef.current = nextStatus;
+    isOrdersLockedRef.current = nextLocked;
     setSessionStatus(nextStatus);
     setIsOrdersLocked(nextLocked);
+    try {
+      localStorage.setItem('sakan_session_status_updated_at_v1', String(nowMs));
+    } catch {
+      // ignore
+    }
 
     triggerSessionStatusNotification(nextStatus, true, { isSupervisor: true });
+    void ensureNotificationPermission(handleSubscribedPush)
+      .then((perm) => setNotificationPermission(perm))
+      .catch(() => {});
     if (firebaseOptedIn && firebaseModuleRef.current) {
       void firebaseModuleRef.current.updateSessionStatusInFirestore(nextStatus);
     }
@@ -2214,6 +2303,7 @@ export default function App() {
         },
         body: JSON.stringify({
           status: nextStatus,
+          updatedAtMs: nowMs,
           excludeEndpoint: myPushSubRef.current?.endpoint,
         }),
       });
@@ -2224,18 +2314,28 @@ export default function App() {
   };
 
   const handleToggleOrdersLock = async () => {
-    await ensureNotificationPermission(handleSubscribedPush).then((perm) =>
-      setNotificationPermission(perm)
-    );
-    const nextLocked = !isOrdersLocked;
+    const nextLocked = !isOrdersLockedRef.current;
     const nextStatus: SessionStatus = nextLocked ? 'sent' : 'open';
+    const nowMs = Math.max(Date.now(), lastLockUpdatedAtMsRef.current + 1);
+    lastLocalLockWriteMsRef.current = nowMs;
+    lastLockUpdatedAtMsRef.current = nowMs;
     initialSyncSettledRef.current = true;
     lastKnownLockRef.current = nextLocked;
     lastKnownSessionStatusRef.current = nextStatus;
+    isOrdersLockedRef.current = nextLocked;
+    sessionStatusRef.current = nextStatus;
     setIsOrdersLocked(nextLocked);
     setSessionStatus(nextStatus);
+    try {
+      localStorage.setItem('sakan_session_status_updated_at_v1', String(nowMs));
+    } catch {
+      // ignore
+    }
     // Supervisor toggles orders: play sound without vibrating the Supervisor's own phone
     triggerSupervisorLockNotification(nextLocked, true, { isSupervisor: true });
+    void ensureNotificationPermission(handleSubscribedPush)
+      .then((perm) => setNotificationPermission(perm))
+      .catch(() => {});
     if (firebaseOptedIn && firebaseModuleRef.current) {
       void firebaseModuleRef.current.updateSessionStatusInFirestore(nextStatus);
     }
@@ -2249,6 +2349,7 @@ export default function App() {
         },
         body: JSON.stringify({
           locked: nextLocked,
+          updatedAtMs: nowMs,
           excludeEndpoint: myPushSubRef.current?.endpoint,
         }),
       });
@@ -2409,10 +2510,19 @@ export default function App() {
     setMyStudentOrders([]);
     persistSentVault([]);
     persistDrafts([]);
+    lastLocalLockWriteMsRef.current = clearedAtMs;
+    lastLockUpdatedAtMsRef.current = clearedAtMs;
     lastKnownLockRef.current = false;
     lastKnownSessionStatusRef.current = 'open';
+    isOrdersLockedRef.current = false;
+    sessionStatusRef.current = 'open';
     setIsOrdersLocked(false);
     setSessionStatus('open');
+    try {
+      localStorage.setItem('sakan_session_status_updated_at_v1', String(clearedAtMs));
+    } catch {
+      // ignore
+    }
 
     try {
       const res = await fetch('/api/orders/clear', {

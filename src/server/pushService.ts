@@ -106,6 +106,7 @@ export async function broadcastWebPushStatusNotification(
         await webpush.sendNotification(sub, payload, {
           urgency: 'high',
           TTL: 86400,
+          timeout: 3000,
         });
         validSubs.push(sub);
       } catch (err: unknown) {
