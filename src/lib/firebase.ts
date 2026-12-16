@@ -244,6 +244,8 @@ export function subscribeToHouseSessionRealtime(params: {
     deliveryFee: number;
     isDeliveryEnabled: boolean;
     isSyrianMenuEnabled: boolean;
+    vodafoneCashNumber: string;
+    vodafoneCashName: string;
     updatedAtMs: number;
   }) => void;
   onItemsUpdate: (items: RoommateOrderItem[]) => void;
@@ -270,6 +272,8 @@ export function subscribeToHouseSessionRealtime(params: {
         deliveryFee: typeof d.deliveryFee === 'number' ? d.deliveryFee : 5,
         isDeliveryEnabled: Boolean(d.isDeliveryEnabled),
         isSyrianMenuEnabled: Boolean(d.isSyrianMenuEnabled),
+        vodafoneCashNumber: typeof d.vodafoneCashNumber === 'string' ? d.vodafoneCashNumber : '',
+        vodafoneCashName: typeof d.vodafoneCashName === 'string' ? d.vodafoneCashName : '',
         updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
       });
     },
@@ -492,6 +496,8 @@ export async function updateSessionConfigInFirestore(updates: {
   deliveryFee?: number;
   isDeliveryEnabled?: boolean;
   isSyrianMenuEnabled?: boolean;
+  vodafoneCashNumber?: string;
+  vodafoneCashName?: string;
 }): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
@@ -509,6 +515,12 @@ export async function updateSessionConfigInFirestore(updates: {
   }
   if (typeof updates.isSyrianMenuEnabled === 'boolean') {
     payload.isSyrianMenuEnabled = updates.isSyrianMenuEnabled;
+  }
+  if (typeof updates.vodafoneCashNumber === 'string') {
+    payload.vodafoneCashNumber = updates.vodafoneCashNumber;
+  }
+  if (typeof updates.vodafoneCashName === 'string') {
+    payload.vodafoneCashName = updates.vodafoneCashName;
   }
 
   try {

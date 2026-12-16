@@ -92,7 +92,11 @@ function broadcastOrdersUpdate(eventType: OrderBroadcastEventType, state: Persis
     deliveryUpdatedAt: state.deliveryUpdatedAt,
     isSyrianMenuEnabled: state.isSyrianMenuEnabled,
     syrianMenuUpdatedAt: state.syrianMenuUpdatedAt,
+    vodafoneCashNumber: state.vodafoneCashNumber,
+    vodafoneCashName: state.vodafoneCashName,
+    vodafoneCashUpdatedAt: state.vodafoneCashUpdatedAt,
     lastClearedAtMs: state.lastClearedAtMs,
+    deletedOrderIds: state.deletedOrderIds,
     timestamp: Date.now(),
   })}\n\n`;
 
@@ -179,7 +183,11 @@ async function startServer() {
         deliveryUpdatedAt: state.deliveryUpdatedAt,
         isSyrianMenuEnabled: state.isSyrianMenuEnabled,
         syrianMenuUpdatedAt: state.syrianMenuUpdatedAt,
+        vodafoneCashNumber: state.vodafoneCashNumber,
+        vodafoneCashName: state.vodafoneCashName,
+        vodafoneCashUpdatedAt: state.vodafoneCashUpdatedAt,
         lastClearedAtMs: state.lastClearedAtMs,
+        deletedOrderIds: state.deletedOrderIds,
       })}\n\n`
     );
     sseClients.add(res);

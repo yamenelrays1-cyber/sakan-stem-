@@ -14,6 +14,9 @@ interface SessionToolbarProps {
   onUpdateDeliverySettings: (enabled: boolean, fee: number) => void;
   isSyrianMenuEnabled?: boolean;
   onToggleSyrianMenu?: () => void;
+  vodafoneCashNumber?: string;
+  vodafoneCashName?: string;
+  onUpdateVodafoneCashSettings?: (number: string, name: string) => void;
 }
 
 export const SessionToolbar: React.FC<SessionToolbarProps> = ({
@@ -28,13 +31,42 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
   onUpdateDeliverySettings,
   isSyrianMenuEnabled = false,
   onToggleSyrianMenu,
+  vodafoneCashNumber = '',
+  vodafoneCashName = '',
+  onUpdateVodafoneCashSettings,
 }) => {
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [feeInput, setFeeInput] = useState<string>(String(deliveryFee || 5));
+  const [vfNumberDraft, setVfNumberDraft] = useState<string>(vodafoneCashNumber);
+  const [vfNameDraft, setVfNameDraft] = useState<string>(vodafoneCashName);
+  const [isEditingVf, setIsEditingVf] = useState<boolean>(false);
+  const [vfSavedRecently, setVfSavedRecently] = useState<boolean>(false);
 
   useEffect(() => {
     setFeeInput(String(deliveryFee));
   }, [deliveryFee]);
+
+  useEffect(() => {
+    if (!isEditingVf) {
+      setVfNumberDraft(vodafoneCashNumber);
+    }
+  }, [vodafoneCashNumber, isEditingVf]);
+
+  useEffect(() => {
+    if (!isEditingVf) {
+      setVfNameDraft(vodafoneCashName);
+    }
+  }, [vodafoneCashName, isEditingVf]);
+
+  const commitVodafoneCash = (rawNum: string = vfNumberDraft, rawName: string = vfNameDraft) => {
+    const cleanNum = toEnglishDigits(rawNum).replace(/[^0-9+\-\s]/g, '').trim();
+    const cleanName = rawName.trim();
+    setVfNumberDraft(cleanNum);
+    setVfNameDraft(cleanName);
+    onUpdateVodafoneCashSettings?.(cleanNum, cleanName);
+    setVfSavedRecently(true);
+    window.setTimeout(() => setVfSavedRecently(false), 2200);
+  };
 
   const handleToggleDelivery = () => {
     const nextEnabled = !isDeliveryEnabled;
@@ -258,6 +290,95 @@ export const SessionToolbar: React.FC<SessionToolbarProps> = ({
             <div className="text-lg font-bold font-mono tabular-nums text-amber-900 mt-0.5">
               {financials.totalChangeToReturn} <span className="text-xs font-normal text-amber-700">ج.م</span>
             </div>
+          </div>
+        </div>
+
+        {/* Supervisor Editable Vodafone Cash Number & Account Holder Name */}
+        <div
+          id="supervisor-vodafone-cash-box"
+          className="p-3.5 rounded-xl bg-rose-50/60 border border-rose-200/80 flex flex-col md:flex-row md:items-center justify-between gap-3"
+        >
+          <div className="space-y-0.5 shrink-0">
+            <div className="text-xs font-extrabold text-rose-900">
+              📱 رقم تحويل فودافون كاش للمشرف
+            </div>
+            <div className="text-[11px] text-rose-800/80">
+              متغير — يظهر للطلاب تلقائياً عند اختيار «فودافون كاش».
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 flex-1 md:justify-end">
+            <input
+              id="supervisor-vodafone-number-input"
+              type="tel"
+              inputMode="tel"
+              dir="ltr"
+              aria-label="رقم فودافون كاش للتحويل"
+              placeholder="010xxxxxxxx"
+              value={vfNumberDraft}
+              onFocus={() => setIsEditingVf(true)}
+              onChange={(e) => {
+                const eng = toEnglishDigits(e.target.value).replace(/[^0-9+\-\s]/g, '');
+                setVfNumberDraft(eng);
+                setVfSavedRecently(false);
+              }}
+              onBlur={() => {
+                setIsEditingVf(false);
+                if (vfNumberDraft.trim() !== vodafoneCashNumber || vfNameDraft.trim() !== vodafoneCashName) {
+                  commitVodafoneCash(vfNumberDraft, vfNameDraft);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  setIsEditingVf(false);
+                  commitVodafoneCash(vfNumberDraft, vfNameDraft);
+                }
+              }}
+              className="w-40 sm:w-44 h-9 px-3 text-center font-mono tabular-nums text-xs sm:text-sm font-bold bg-white border border-rose-300 rounded-xl text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-500"
+            />
+            <input
+              id="supervisor-vodafone-name-input"
+              type="text"
+              aria-label="الاسم المسجل لرقم فودافون كاش"
+              placeholder="اسم صاحب الرقم..."
+              value={vfNameDraft}
+              onFocus={() => setIsEditingVf(true)}
+              onChange={(e) => {
+                setVfNameDraft(e.target.value);
+                setVfSavedRecently(false);
+              }}
+              onBlur={() => {
+                setIsEditingVf(false);
+                if (vfNumberDraft.trim() !== vodafoneCashNumber || vfNameDraft.trim() !== vodafoneCashName) {
+                  commitVodafoneCash(vfNumberDraft, vfNameDraft);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  setIsEditingVf(false);
+                  commitVodafoneCash(vfNumberDraft, vfNameDraft);
+                }
+              }}
+              className="w-44 sm:w-52 h-9 px-3 text-xs sm:text-sm font-bold bg-white border border-rose-300 rounded-xl text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-500"
+            />
+            <button
+              id="supervisor-vodafone-save-btn"
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setIsEditingVf(false);
+                commitVodafoneCash(vfNumberDraft, vfNameDraft);
+              }}
+              className={`min-h-[36px] px-3.5 py-1.5 text-xs font-extrabold rounded-xl transition-colors whitespace-nowrap cursor-pointer ${
+                vfSavedRecently
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-rose-700 hover:bg-rose-600 text-white'
+              }`}
+            >
+              {vfSavedRecently ? 'تم الحفظ ✅' : 'حفظ الرقم'}
+            </button>
           </div>
         </div>
       </div>

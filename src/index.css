@@ -136,7 +136,9 @@
 
 #top[data-theme="dark"] .text-rose-700,
 #top[data-theme="dark"] .text-rose-800,
-#top[data-theme="dark"] .text-rose-900 {
+#top[data-theme="dark"] .text-rose-800\/80,
+#top[data-theme="dark"] .text-rose-900,
+#top[data-theme="dark"] .text-rose-950 {
   color: #fda4af !important;
 }
 

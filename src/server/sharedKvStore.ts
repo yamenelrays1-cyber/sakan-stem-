@@ -3,11 +3,13 @@ import {
   loadFullAppState,
   loadPushSubscriptions,
   savePersistedClearEpoch,
+  savePersistedDeletedIds,
   savePersistedDeliveryState,
   savePersistedLockState,
   savePersistedOrders,
   savePersistedSessionStatus,
   savePersistedSyrianMenuState,
+  savePersistedVodafoneCashState,
   savePushSubscriptions,
   type PersistedAppState,
 } from './ordersStore.ts';
@@ -32,7 +34,11 @@ export interface SharedAppSnapshot {
   deliveryUpdatedAt: number;
   isSyrianMenuEnabled: boolean;
   syrianMenuUpdatedAt: number;
+  vodafoneCashNumber?: string;
+  vodafoneCashName?: string;
+  vodafoneCashUpdatedAt?: number;
   lastClearedAtMs: number;
+  deletedOrderIds?: string[];
   subscriptions?: webpush.PushSubscription[];
 }
 
@@ -100,9 +106,21 @@ export async function pullSharedSnapshotToDisk(
       Number.isFinite(Number(remote.lastClearedAtMs)) && Number(remote.lastClearedAtMs) > 0
         ? Number(remote.lastClearedAtMs)
         : 0;
-    if (remoteClearedAt > local.lastClearedAtMs) {
+    const isRemoteNewClear = remoteClearedAt > local.lastClearedAtMs;
+    if (isRemoteNewClear) {
       savePersistedClearEpoch(remoteClearedAt, runtimeDir);
     }
+
+    const remoteDeletedIds = Array.isArray(remote.deletedOrderIds)
+      ? remote.deletedOrderIds.map(String).filter(Boolean)
+      : [];
+    const nextDeletedIds = isRemoteNewClear
+      ? remoteDeletedIds
+      : Array.from(new Set([...local.deletedOrderIds, ...remoteDeletedIds])).slice(-500);
+    if (remoteDeletedIds.length > 0 || isRemoteNewClear) {
+      savePersistedDeletedIds(nextDeletedIds, runtimeDir);
+    }
+    const deletedSet = new Set(nextDeletedIds);
 
     const remoteOrdersUpdatedAt =
       Number.isFinite(Number(remote.ordersUpdatedAt)) && Number(remote.ordersUpdatedAt) > 0
@@ -113,11 +131,11 @@ export async function pullSharedSnapshotToDisk(
       remote.hasPersistedOrdersMutation &&
       Array.isArray(remote.orders) &&
       (remoteOrdersUpdatedAt > local.ordersUpdatedAt ||
-        remoteClearedAt > local.lastClearedAtMs ||
+        isRemoteNewClear ||
         !local.hasPersistedOrdersMutation)
     ) {
       savePersistedOrders(
-        remote.orders,
+        remote.orders.filter((o) => !deletedSet.has(o.id)),
         runtimeDir,
         Math.max(remoteOrdersUpdatedAt, remoteClearedAt, Date.now())
       );
@@ -165,6 +183,20 @@ export async function pullSharedSnapshotToDisk(
       );
     }
 
+    const remoteVodafoneTs =
+      Number.isFinite(Number(remote.vodafoneCashUpdatedAt)) &&
+      Number(remote.vodafoneCashUpdatedAt) > 0
+        ? Number(remote.vodafoneCashUpdatedAt)
+        : 0;
+    if (remoteVodafoneTs > local.vodafoneCashUpdatedAt) {
+      savePersistedVodafoneCashState(
+        String(remote.vodafoneCashNumber || ''),
+        String(remote.vodafoneCashName || ''),
+        remoteVodafoneTs,
+        runtimeDir
+      );
+    }
+
     if (Array.isArray(remote.subscriptions) && remote.subscriptions.length > 0) {
       const localSubs = loadPushSubscriptions(runtimeDir);
       const map = new Map<string, webpush.PushSubscription>();
@@ -206,7 +238,11 @@ export async function pushDiskSnapshotToSharedKv(
       deliveryUpdatedAt: state.deliveryUpdatedAt,
       isSyrianMenuEnabled: state.isSyrianMenuEnabled,
       syrianMenuUpdatedAt: state.syrianMenuUpdatedAt,
+      vodafoneCashNumber: state.vodafoneCashNumber,
+      vodafoneCashName: state.vodafoneCashName,
+      vodafoneCashUpdatedAt: state.vodafoneCashUpdatedAt,
       lastClearedAtMs: state.lastClearedAtMs,
+      deletedOrderIds: state.deletedOrderIds,
       subscriptions,
     };
 

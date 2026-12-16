@@ -1620,4 +1620,286 @@ test('Syrian sandwich spice variants (حار / عادي) validate, aggregate sep
   assert.equal(edited.updatedOrders[1].itemName, 'بطاطس كبير (حار)');
 });
 
+test('reconcileMasterOrdersFromServer preserves optimistic isPaid ("استلمت") under write guard and merges split-container orders without erasing them', async () => {
+  const { reconcileMasterOrdersFromServer, reconcileStudentOrdersFromServer } = await import(
+    './orderAggregator.ts'
+  );
+
+  const clickMs = 1_766_000_000_000;
+  const orderA = createMockOrder({
+    id: 'ord_a',
+    roommateName: 'أحمد',
+    itemName: 'بطاطس وسط',
+    isPaid: true,
+    updatedAt: new Date(clickMs).toISOString(),
+  });
+  const orderB = createMockOrder({
+    id: 'ord_b',
+    roommateName: 'محمود',
+    itemName: 'تومية وسط',
+    isPaid: false,
+    updatedAt: new Date(clickMs - 5_000).toISOString(),
+  });
+
+  // 1. Concurrent/stale server poll with equal ordersUpdatedAt & isPaid:false during write guard MUST keep isPaid:true
+  const staleOrderA = { ...orderA, isPaid: false, updatedAt: new Date(clickMs - 2_000).toISOString() };
+  const guarded = reconcileMasterOrdersFromServer({
+    currentOrders: [orderA, orderB],
+    incomingOrders: [staleOrderA, orderB],
+    incomingOrdersUpdatedAt: clickMs,
+    lastSyncedUpdatedAt: clickMs,
+    hasPersistedOrdersMutation: true,
+    effectiveClearEpochMs: 0,
+    deletedOrderIds: new Set(),
+    lastLocalOrdersWriteMs: clickMs,
+    nowMs: clickMs + 1_500,
+  });
+  assert.equal(guarded.appliedServerList, false);
+  assert.equal(guarded.orders.find((o) => o.id === 'ord_a')?.isPaid, true);
+
+  // 2. Partial split-container response returning only orderB MUST NOT drop orderA unless deletedOrderIds contains ord_a
+  const splitContainer = reconcileMasterOrdersFromServer({
+    currentOrders: [orderA],
+    incomingOrders: [orderB],
+    incomingOrdersUpdatedAt: clickMs + 20_000,
+    lastSyncedUpdatedAt: clickMs,
+    hasPersistedOrdersMutation: true,
+    effectiveClearEpochMs: 0,
+    deletedOrderIds: new Set(),
+    serverDeletedOrderIds: [],
+    lastLocalOrdersWriteMs: 0,
+    nowMs: clickMs + 25_000,
+  });
+  assert.equal(splitContainer.appliedServerList, true);
+  assert.deepEqual(
+    splitContainer.orders.map((o) => o.id).sort(),
+    ['ord_a', 'ord_b']
+  );
+
+  // 3. Explicit serverDeletedOrderIds removes deleted item permanently while retaining remaining orders
+  const withDeleted = reconcileMasterOrdersFromServer({
+    currentOrders: [orderA, orderB],
+    incomingOrders: [orderB],
+    incomingOrdersUpdatedAt: clickMs + 30_000,
+    lastSyncedUpdatedAt: clickMs + 20_000,
+    hasPersistedOrdersMutation: true,
+    effectiveClearEpochMs: 0,
+    deletedOrderIds: new Set(),
+    serverDeletedOrderIds: ['ord_a'],
+    lastLocalOrdersWriteMs: 0,
+    nowMs: clickMs + 35_000,
+  });
+  assert.deepEqual(
+    withDeleted.orders.map((o) => o.id),
+    ['ord_b']
+  );
+
+  // 4. Student reconciliation also retains existing non-deleted items across partial server polls
+  const studentReconciled = reconcileStudentOrdersFromServer({
+    currentOrders: [orderA],
+    incomingOrders: [orderB],
+    effectiveClearEpochMs: 0,
+    deletedOrderIds: new Set(),
+    serverDeletedOrderIds: [],
+    lastLocalWriteMs: 0,
+    nowMs: clickMs + 40_000,
+  });
+  assert.deepEqual(
+    studentReconciled.map((o) => o.id).sort(),
+    ['ord_a', 'ord_b']
+  );
+});
+
+test('ordersHandler supports atomic batch submission, supervisor-edit, delete-batch, settle-roommate with change, and variable vodafone-cash config', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { setupInitialSupervisorPasscode } = await import('../server/supervisorAuth.ts');
+  const { handleGetOrdersRequest, handleOrderActionRequest } = await import('../server/ordersHandler.ts');
+
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sakan-atomic-test-'));
+  t.after(() => {
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
+
+  const envSecret = 'atomic_test_secret_at_least_32_chars_long';
+  const setup = setupInitialSupervisorPasscode('DormMaster#2026', {
+    runtimeDir,
+    envPasscode: '',
+    envSecret,
+  });
+  assert.equal(setup.ok, true);
+  const supervisorAuthHeaders = { authorization: `Bearer ${setup.token}` };
+  const opts = { runtimeDir, envPasscode: '', envSecret };
+
+  // 1. Supervisor sets variable Vodafone Cash number and account holder name
+  const vfTs = Date.now() + 2_000;
+  const setVf = handleOrderActionRequest({
+    action: 'vodafone-cash',
+    body: { number: '٠١٠٩٨٧٦٥٤٣٢', name: 'يامن الريس', updatedAtMs: vfTs },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(setVf.status, 200);
+  assert.equal(setVf.body.vodafoneCashNumber, '01098765432');
+  assert.equal(setVf.body.vodafoneCashName, 'يامن الريس');
+
+  // Stale older update is rejected
+  const staleVf = handleOrderActionRequest({
+    action: 'vodafone-cash',
+    body: { number: '01000000000', name: 'قديم', updatedAtMs: vfTs - 1_000 },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(staleVf.status, 200);
+  assert.equal(staleVf.body.vodafoneCashNumber, '01098765432');
+
+  // Student GET exposes the variable Vodafone Cash number & name
+  const studentCheck = handleGetOrdersRequest({
+    query: { mode: 'student', deviceId: 'dev_vf_student' },
+    options: opts,
+  });
+  assert.equal(studentCheck.status, 200);
+  assert.equal(studentCheck.body.vodafoneCashNumber, '01098765432');
+  assert.equal(studentCheck.body.vodafoneCashName, 'يامن الريس');
+
+  // 2. Atomic batch submit inserts multiple orders together with wallet payment method
+  const batchRes = handleOrderActionRequest({
+    action: 'batch',
+    body: {
+      deviceId: 'dev_batch_1',
+      paymentMethod: 'wallet',
+      cashPaidAmount: 0,
+      orders: [
+        {
+          id: 'ord_batch_1',
+          deviceId: 'dev_batch_1',
+          roommateName: 'عمر خالد',
+          roomNumber: '405',
+          itemName: 'شيبسي عائلي',
+          quantity: 1,
+          unitPrice: 15,
+          paymentMethod: 'wallet',
+          cashPaidAmount: 0,
+        },
+        {
+          id: 'ord_batch_2',
+          deviceId: 'dev_batch_1',
+          roommateName: 'عمر خالد',
+          roomNumber: '405',
+          itemName: 'بيبسي كانز',
+          quantity: 2,
+          unitPrice: 15,
+          paymentMethod: 'wallet',
+          cashPaidAmount: 0,
+        },
+      ],
+    },
+    options: opts,
+  });
+  assert.equal(batchRes.status, 200);
+  assert.equal((batchRes.body.orders as RoommateOrderItem[]).length, 2);
+
+  // 3. Settle roommate mark_paid with isChangeReturned=false (e.g. cold/split container with snapshot fallback)
+  const settlePaid = handleOrderActionRequest({
+    action: 'settle-roommate',
+    body: {
+      orderIds: ['ord_batch_1', 'ord_batch_2'],
+      mode: 'mark_paid',
+      isChangeReturned: false,
+      orderSnapshots: [
+        {
+          id: 'ord_batch_1',
+          deviceId: 'dev_batch_1',
+          roommateName: 'عمر خالد',
+          roomNumber: 'غرفة 405',
+          itemName: 'شيبسي عائلي',
+          quantity: 1,
+          unitPrice: 15,
+          paymentMethod: 'wallet',
+          cashPaidAmount: 0,
+          isPaid: false,
+        },
+      ],
+    },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(settlePaid.status, 200);
+  const masterAfterPay = handleGetOrdersRequest({
+    query: { mode: 'master' },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  const paidOrders = masterAfterPay.body.orders as RoommateOrderItem[];
+  assert.equal(paidOrders.every((o) => o.isPaid === true), true);
+
+  // 4. Atomic supervisor-edit updates one, adds one, deletes one, and records deletedOrderIds
+  const supEdit = handleOrderActionRequest({
+    action: 'supervisor-edit',
+    body: {
+      deletedOrderIds: ['ord_batch_2'],
+      updatedOrders: [
+        {
+          id: 'ord_batch_1',
+          itemName: 'شيبسي كبير',
+          quantity: 2,
+          unitPrice: 20,
+          roommateName: 'عمر خالد',
+          roomNumber: '405',
+          paymentMethod: 'cash',
+          isPaid: true,
+          cashPaidAmount: 50,
+          isChangeReturned: false,
+        },
+      ],
+      addedOrders: [
+        {
+          id: 'ord_batch_3',
+          deviceId: 'dev_batch_1',
+          roommateName: 'عمر خالد',
+          roomNumber: '405',
+          itemName: 'تومية وسط',
+          quantity: 1,
+          unitPrice: 5,
+          paymentMethod: 'cash',
+          isPaid: true,
+          cashPaidAmount: 0,
+        },
+      ],
+    },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(supEdit.status, 200);
+  assert.equal((supEdit.body.deletedOrderIds as string[]).includes('ord_batch_2'), true);
+
+  const afterSupEdit = handleGetOrdersRequest({
+    query: { mode: 'master' },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  const afterEditList = afterSupEdit.body.orders as RoommateOrderItem[];
+  assert.deepEqual(
+    afterEditList.map((o) => o.id).sort(),
+    ['ord_batch_1', 'ord_batch_3']
+  );
+
+  // 5. Atomic delete-batch removes remaining items cleanly
+  const delBatch = handleOrderActionRequest({
+    action: 'delete-batch',
+    body: { orderIds: ['ord_batch_1', 'ord_batch_3'] },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal(delBatch.status, 200);
+  const afterDel = handleGetOrdersRequest({
+    query: { mode: 'master' },
+    headers: supervisorAuthHeaders,
+    options: opts,
+  });
+  assert.equal((afterDel.body.orders as RoommateOrderItem[]).length, 0);
+});
+
+
 

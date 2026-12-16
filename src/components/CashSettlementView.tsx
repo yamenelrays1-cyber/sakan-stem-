@@ -18,6 +18,7 @@ interface CashSettlementViewProps {
   ) => Promise<void> | void;
   isSyrianMenuEnabled?: boolean;
   onDeleteOrder: (orderId: string) => void;
+  onDeleteOrdersBatch?: (orderIds: string[]) => void;
 }
 
 type PaymentTab = 'all' | 'unpaid' | 'paid' | 'has_change' | 'cash' | 'vodafone_cash';
@@ -30,6 +31,7 @@ export const CashSettlementView: React.FC<CashSettlementViewProps> = ({
   onEditRoommateOrders,
   isSyrianMenuEnabled = false,
   onDeleteOrder,
+  onDeleteOrdersBatch,
 }) => {
   const [paymentTab, setPaymentTab] = useState<PaymentTab>('all');
   const [selectedRoom, setSelectedRoom] = useState<string>('all');
@@ -442,8 +444,11 @@ export const CashSettlementView: React.FC<CashSettlementViewProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        for (const item of summary.items) {
-                          onDeleteOrder(item.id);
+                        const ids = summary.items.map((item) => item.id);
+                        if (onDeleteOrdersBatch) {
+                          onDeleteOrdersBatch(ids);
+                        } else {
+                          for (const id of ids) onDeleteOrder(id);
                         }
                       }}
                       className="min-h-[40px] px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer"
@@ -587,8 +592,11 @@ export const CashSettlementView: React.FC<CashSettlementViewProps> = ({
                           <button
                             type="button"
                             onClick={() => {
-                              for (const item of summary.items) {
-                                onDeleteOrder(item.id);
+                              const ids = summary.items.map((item) => item.id);
+                              if (onDeleteOrdersBatch) {
+                                onDeleteOrdersBatch(ids);
+                              } else {
+                                for (const id of ids) onDeleteOrder(id);
                               }
                             }}
                             className="min-h-[32px] px-2 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"

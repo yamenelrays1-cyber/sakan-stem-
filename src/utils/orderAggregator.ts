@@ -1206,11 +1206,35 @@ export function prepareOrdersForSupervisorSubmission(params: {
   };
 }
 
+export const SUPERVISOR_LOCAL_ORDERS_GUARD_MS = 10000;
+
+function pickPreferredOrderVersion(params: {
+  current: RoommateOrderItem;
+  incoming: RoommateOrderItem;
+  preferIncomingOnTie: boolean;
+  protectLocalWrites: boolean;
+}): RoommateOrderItem {
+  if (params.protectLocalWrites) {
+    return params.current;
+  }
+  const currentUpdatedMs = Date.parse(params.current.updatedAt || '');
+  const incomingUpdatedMs = Date.parse(params.incoming.updatedAt || '');
+  const validCurrent = Number.isFinite(currentUpdatedMs) ? currentUpdatedMs : 0;
+  const validIncoming = Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : 0;
+  if (validIncoming > validCurrent) {
+    return params.incoming;
+  }
+  if (validCurrent > validIncoming) {
+    return params.current;
+  }
+  return params.preferIncomingOnTie ? params.incoming : params.current;
+}
+
 /**
- * Reconciles Supervisor master orders with a server poll response so cold or stale
- * serverless containers (returning empty or older snapshots) can never cause the
- * Supervisor list to flicker to 0 and back, while genuine updates and "مسح الكل"
- * clear epochs still apply immediately.
+ * Reconciles Supervisor master orders with a server poll response so cold, stale,
+ * or split serverless containers can never wipe Supervisor orders or revert
+ * optimistic actions like "استلمت الفلوس", while genuine updates, explicit deletions,
+ * and "مسح الكل" clear epochs still apply immediately.
  */
 export function reconcileMasterOrdersFromServer(params: {
   currentOrders: RoommateOrderItem[];
@@ -1220,20 +1244,30 @@ export function reconcileMasterOrdersFromServer(params: {
   hasPersistedOrdersMutation: boolean;
   effectiveClearEpochMs: number;
   deletedOrderIds: ReadonlySet<string>;
+  serverDeletedOrderIds?: readonly string[];
+  lastLocalOrdersWriteMs?: number;
+  nowMs?: number;
 }): {
   orders: RoommateOrderItem[];
   nextSyncedUpdatedAt: number;
   appliedServerList: boolean;
 } {
+  const mergedDeletedIds = new Set<string>(params.deletedOrderIds);
+  if (Array.isArray(params.serverDeletedOrderIds)) {
+    for (const id of params.serverDeletedOrderIds) {
+      if (id) mergedDeletedIds.add(id);
+    }
+  }
+
   const currentFiltered = filterOrdersAfterClearEpoch(
     params.currentOrders,
     params.effectiveClearEpochMs
-  ).filter((o) => !params.deletedOrderIds.has(o.id));
+  ).filter((o) => !mergedDeletedIds.has(o.id));
 
   const incomingFiltered = filterOrdersAfterClearEpoch(
     params.incomingOrders,
     params.effectiveClearEpochMs
-  ).filter((o) => !params.deletedOrderIds.has(o.id));
+  ).filter((o) => !mergedDeletedIds.has(o.id));
 
   const incomingTs =
     Number.isFinite(params.incomingOrdersUpdatedAt) && params.incomingOrdersUpdatedAt > 0
@@ -1262,10 +1296,111 @@ export function reconcileMasterOrdersFromServer(params: {
     };
   }
 
-  // 3. Authoritative server list (initial non-empty sync, newer mutation, or genuine delete/clear)
+  const now = params.nowMs ?? Date.now();
+  const lastWrite = params.lastLocalOrdersWriteMs ?? 0;
+  const protectLocalWrites =
+    lastWrite > 0 && now - lastWrite >= 0 && now - lastWrite < SUPERVISOR_LOCAL_ORDERS_GUARD_MS;
+
+  // Merge non-deleted orders from current + incoming so partial/split containers never erase items
+  const mergedMap = new Map<string, RoommateOrderItem>();
+  for (const ord of currentFiltered) {
+    mergedMap.set(ord.id, ord);
+  }
+  const preferIncomingOnTie = incomingTs > lastSyncedTs;
+  for (const ord of incomingFiltered) {
+    const existing = mergedMap.get(ord.id);
+    if (!existing) {
+      mergedMap.set(ord.id, ord);
+    } else {
+      mergedMap.set(
+        ord.id,
+        pickPreferredOrderVersion({
+          current: existing,
+          incoming: ord,
+          preferIncomingOnTie,
+          protectLocalWrites,
+        })
+      );
+    }
+  }
+
+  const mergedList = Array.from(mergedMap.values()).sort((a, b) =>
+    (b.createdAt || '').localeCompare(a.createdAt || '')
+  );
+
+  // If a recent local write is still settling and server snapshot has <= timestamp, don't advance as appliedServerList
+  if (protectLocalWrites && incomingTs <= lastSyncedTs) {
+    return {
+      orders: mergedList,
+      nextSyncedUpdatedAt: Math.max(lastSyncedTs, incomingTs, params.effectiveClearEpochMs),
+      appliedServerList: false,
+    };
+  }
+
   return {
-    orders: incomingFiltered,
+    orders: mergedList,
     nextSyncedUpdatedAt: Math.max(lastSyncedTs, incomingTs, params.effectiveClearEpochMs),
     appliedServerList: true,
   };
+}
+
+/**
+ * Safely merges a Student's local sent orders with the server's response so cold/partial
+ * polls never wipe submitted items or revert local edits/payment updates.
+ */
+export function reconcileStudentOrdersFromServer(params: {
+  currentOrders: RoommateOrderItem[];
+  incomingOrders: RoommateOrderItem[];
+  effectiveClearEpochMs: number;
+  deletedOrderIds: ReadonlySet<string>;
+  serverDeletedOrderIds?: readonly string[];
+  lastLocalWriteMs?: number;
+  nowMs?: number;
+}): RoommateOrderItem[] {
+  const mergedDeletedIds = new Set<string>(params.deletedOrderIds);
+  if (Array.isArray(params.serverDeletedOrderIds)) {
+    for (const id of params.serverDeletedOrderIds) {
+      if (id) mergedDeletedIds.add(id);
+    }
+  }
+
+  const currentFiltered = filterOrdersAfterClearEpoch(
+    params.currentOrders,
+    params.effectiveClearEpochMs
+  ).filter((o) => !mergedDeletedIds.has(o.id));
+
+  const incomingFiltered = filterOrdersAfterClearEpoch(
+    params.incomingOrders,
+    params.effectiveClearEpochMs
+  ).filter((o) => !mergedDeletedIds.has(o.id));
+
+  const now = params.nowMs ?? Date.now();
+  const lastWrite = params.lastLocalWriteMs ?? 0;
+  const protectLocalWrites =
+    lastWrite > 0 && now - lastWrite >= 0 && now - lastWrite < SUPERVISOR_LOCAL_ORDERS_GUARD_MS;
+
+  const mergedMap = new Map<string, RoommateOrderItem>();
+  for (const ord of currentFiltered) {
+    mergedMap.set(ord.id, ord);
+  }
+  for (const ord of incomingFiltered) {
+    const existing = mergedMap.get(ord.id);
+    if (!existing) {
+      mergedMap.set(ord.id, ord);
+    } else {
+      mergedMap.set(
+        ord.id,
+        pickPreferredOrderVersion({
+          current: existing,
+          incoming: ord,
+          preferIncomingOnTie: !protectLocalWrites,
+          protectLocalWrites,
+        })
+      );
+    }
+  }
+
+  return Array.from(mergedMap.values()).sort((a, b) =>
+    (b.createdAt || '').localeCompare(a.createdAt || '')
+  );
 }

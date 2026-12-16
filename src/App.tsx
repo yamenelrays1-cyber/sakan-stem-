@@ -26,6 +26,7 @@ import {
   mergeDraftItemIntoCart,
   prepareOrdersForSupervisorSubmission,
   reconcileMasterOrdersFromServer,
+  reconcileStudentOrdersFromServer,
 } from './utils/orderAggregator';
 import {
   sanitizeTextInput,
@@ -354,6 +355,21 @@ export default function App() {
       return false;
     }
   });
+  const [vodafoneCashNumber, setVodafoneCashNumber] = useState<string>(() => {
+    try {
+      return localStorage.getItem('sakan_vodafone_cash_number_v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [vodafoneCashName, setVodafoneCashName] = useState<string>(() => {
+    try {
+      return localStorage.getItem('sakan_vodafone_cash_name_v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [copiedVodafoneRecently, setCopiedVodafoneRecently] = useState<boolean>(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState<boolean>(false);
   const [profileLastEditedAtMs, setProfileLastEditedAtMs] = useState<number | null>(() => {
     try {
@@ -437,9 +453,15 @@ export default function App() {
   const lastDeliveryUpdatedAtMsRef = useRef<number>(0);
   const lastLocalSyrianWriteMsRef = useRef<number>(0);
   const lastSyrianUpdatedAtMsRef = useRef<number>(0);
+  const lastLocalVodafoneWriteMsRef = useRef<number>(0);
+  const lastVodafoneUpdatedAtMsRef = useRef<number>(0);
   const lastLocalLockWriteMsRef = useRef<number>(0);
   const lastLockUpdatedAtMsRef = useRef<number>(0);
   const lastMasterOrdersUpdatedAtRef = useRef<number>(0);
+  const lastLocalMasterOrdersWriteMsRef = useRef<number>(0);
+  const lastLocalStudentOrdersWriteMsRef = useRef<number>(0);
+  const masterFetchSeqRef = useRef<number>(0);
+  const studentFetchSeqRef = useRef<number>(0);
   const sessionStatusRef = useRef<SessionStatus>(sessionStatus);
   sessionStatusRef.current = sessionStatus;
   const isOrdersLockedRef = useRef<boolean>(isOrdersLocked);
@@ -506,6 +528,37 @@ export default function App() {
     []
   );
 
+  const applyIncomingVodafoneCashState = useCallback(
+    (number: string, name: string, incomingUpdatedAtMs: number = 0) => {
+      if (
+        !shouldApplyRemoteToggleUpdate({
+          incomingUpdatedAtMs,
+          lastKnownUpdatedAtMs: lastVodafoneUpdatedAtMsRef.current,
+          lastLocalWriteMs: lastLocalVodafoneWriteMsRef.current,
+        })
+      ) {
+        return;
+      }
+      const cleanNumber = sanitizeTextInput(toEnglishDigits(number || '').replace(/[^0-9+\-\s]/g, ''), 24).trim();
+      const cleanName = sanitizeTextInput(name || '', 60).trim();
+      if (incomingUpdatedAtMs > lastVodafoneUpdatedAtMsRef.current) {
+        lastVodafoneUpdatedAtMsRef.current = incomingUpdatedAtMs;
+      }
+      setVodafoneCashNumber(cleanNumber);
+      setVodafoneCashName(cleanName);
+      try {
+        localStorage.setItem('sakan_vodafone_cash_number_v1', cleanNumber);
+        localStorage.setItem('sakan_vodafone_cash_name_v1', cleanName);
+        if (incomingUpdatedAtMs > 0) {
+          localStorage.setItem('sakan_vodafone_cash_updated_at_v1', String(incomingUpdatedAtMs));
+        }
+      } catch {
+        // ignore
+      }
+    },
+    []
+  );
+
   const persistDrafts = useCallback(
     (updater: RoommateOrderItem[] | ((prev: RoommateOrderItem[]) => RoommateOrderItem[])) => {
       setDraftStudentOrders((prev) => {
@@ -551,17 +604,48 @@ export default function App() {
     []
   );
 
-  const markOrderDeletedLocally = useCallback((orderId: string) => {
-    deletedOrderIdsRef.current.add(orderId);
-    try {
-      localStorage.setItem(
-        DELETED_ORDER_IDS_KEY,
-        JSON.stringify(Array.from(deletedOrderIdsRef.current).slice(-300))
-      );
-    } catch {
-      // ignore
+  const markOrdersDeletedLocally = useCallback((orderIds: string[]) => {
+    let added = false;
+    for (const orderId of orderIds) {
+      if (orderId && !deletedOrderIdsRef.current.has(orderId)) {
+        deletedOrderIdsRef.current.add(orderId);
+        added = true;
+      }
+    }
+    if (added) {
+      try {
+        localStorage.setItem(
+          DELETED_ORDER_IDS_KEY,
+          JSON.stringify(Array.from(deletedOrderIdsRef.current).slice(-500))
+        );
+      } catch {
+        // ignore
+      }
     }
   }, []);
+
+  const markOrderDeletedLocally = useCallback(
+    (orderId: string) => {
+      markOrdersDeletedLocally([orderId]);
+    },
+    [markOrdersDeletedLocally]
+  );
+
+  const syncDeletedIdsFromServer = useCallback(
+    (rawIds: unknown) => {
+      if (!Array.isArray(rawIds) || rawIds.length === 0) return [] as string[];
+      const ids = rawIds.map((x) => String(x || '').trim()).filter(Boolean);
+      if (ids.length === 0) return [] as string[];
+      markOrdersDeletedLocally(ids);
+      const deletedSet = new Set(ids);
+      persistSentVault((prev) => prev.filter((o) => !deletedSet.has(o.id)));
+      setMyStudentOrders((prev) => prev.filter((o) => !deletedSet.has(o.id)));
+      persistMasterOrders((prev) => prev.filter((o) => !deletedSet.has(o.id)));
+      setFirestoreMasterOrders((prev) => prev.filter((o) => !deletedSet.has(o.id)));
+      return ids;
+    },
+    [markOrdersDeletedLocally, persistSentVault, persistMasterOrders]
+  );
 
   const applyClearEpoch = useCallback(
     (incomingClearedAtMs: number) => {
@@ -848,6 +932,11 @@ export default function App() {
                   s.updatedAtMs
                 );
                 applyIncomingSyrianMenuState(s.isSyrianMenuEnabled, s.updatedAtMs);
+                applyIncomingVodafoneCashState(
+                  s.vodafoneCashNumber,
+                  s.vodafoneCashName,
+                  s.updatedAtMs
+                );
               }
             },
             onItemsUpdate: (items) => {
@@ -884,6 +973,7 @@ export default function App() {
     applyIncomingSessionStatus,
     applyIncomingDeliveryState,
     applyIncomingSyrianMenuState,
+    applyIncomingVodafoneCashState,
   ]);
 
   // Merge server orders (+ optional Firebase onSnapshot orders) cleanly for Master & Summary Modal
@@ -1001,39 +1091,54 @@ export default function App() {
 
   // Fetch ONLY this phone's orders for Student Edition
   const fetchMyPhoneOrders = useCallback(async () => {
+    const seq = ++studentFetchSeqRef.current;
+    const fetchStartedAtMs = Date.now();
     try {
       const res = await fetch(`/api/orders?mode=student&deviceId=${encodeURIComponent(deviceId)}`);
+      if (seq !== studentFetchSeqRef.current) return;
       if (res.ok) {
         const data = await res.json();
+        if (seq !== studentFetchSeqRef.current) return;
         if (typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0) {
           applyClearEpoch(data.lastClearedAtMs);
         }
+        const serverDeletedIds = syncDeletedIdsFromServer(data.deletedOrderIds);
         const effectiveEpoch = Math.max(
           lastClearedAtMsRef.current,
           typeof data.lastClearedAtMs === 'number' ? data.lastClearedAtMs : 0
         );
-        if (Array.isArray(data.orders)) {
+        const latestLocalWriteMs = Math.max(
+          lastLocalStudentOrdersWriteMsRef.current,
+          lastLocalMasterOrdersWriteMsRef.current
+        );
+        if (Array.isArray(data.orders) && fetchStartedAtMs >= latestLocalWriteMs) {
           const validServerOrders = filterOrdersAfterClearEpoch(data.orders, effectiveEpoch).filter(
             (o) => !deletedOrderIdsRef.current.has(o.id)
           );
-          if (validServerOrders.length > 0) {
-            setMyStudentOrders(validServerOrders);
-            persistSentVault((prev) => {
-              const map = new Map<string, RoommateOrderItem>();
-              for (const o of filterOrdersAfterClearEpoch(prev, effectiveEpoch)) {
-                if (!deletedOrderIdsRef.current.has(o.id)) map.set(o.id, o);
-              }
-              for (const o of validServerOrders) {
-                const existing = map.get(o.id);
-                if (!existing || o.updatedAt >= existing.updatedAt) {
-                  map.set(o.id, o);
-                }
-              }
-              return Array.from(map.values());
-            });
-          } else {
-            // Do NOT wipe persisted local sent orders on cold server restart; only clear via clearEpoch
-            setMyStudentOrders((prev) => filterOrdersAfterClearEpoch(prev, effectiveEpoch));
+          const nowMs = Date.now();
+          setMyStudentOrders((prev) =>
+            reconcileStudentOrdersFromServer({
+              currentOrders: prev,
+              incomingOrders: validServerOrders,
+              effectiveClearEpochMs: effectiveEpoch,
+              deletedOrderIds: deletedOrderIdsRef.current,
+              serverDeletedOrderIds: serverDeletedIds,
+              lastLocalWriteMs: latestLocalWriteMs,
+              nowMs,
+            })
+          );
+          if (validServerOrders.length > 0 || serverDeletedIds.length > 0) {
+            persistSentVault((prev) =>
+              reconcileStudentOrdersFromServer({
+                currentOrders: prev,
+                incomingOrders: validServerOrders,
+                effectiveClearEpochMs: effectiveEpoch,
+                deletedOrderIds: deletedOrderIdsRef.current,
+                serverDeletedOrderIds: serverDeletedIds,
+                lastLocalWriteMs: latestLocalWriteMs,
+                nowMs,
+              })
+            );
           }
         }
         const incomingLockTs =
@@ -1060,6 +1165,16 @@ export default function App() {
             typeof data.syrianMenuUpdatedAt === 'number' ? data.syrianMenuUpdatedAt : 0
           );
         }
+        if (
+          typeof data.vodafoneCashNumber === 'string' ||
+          typeof data.vodafoneCashName === 'string'
+        ) {
+          applyIncomingVodafoneCashState(
+            typeof data.vodafoneCashNumber === 'string' ? data.vodafoneCashNumber : '',
+            typeof data.vodafoneCashName === 'string' ? data.vodafoneCashName : '',
+            typeof data.vodafoneCashUpdatedAt === 'number' ? data.vodafoneCashUpdatedAt : 0
+          );
+        }
       }
     } catch {
       // ignore offline fetch errors
@@ -1067,42 +1182,52 @@ export default function App() {
   }, [
     deviceId,
     applyClearEpoch,
+    syncDeletedIdsFromServer,
     persistSentVault,
     applyIncomingLockState,
     applyIncomingSessionStatus,
     applyIncomingDeliveryState,
     applyIncomingSyrianMenuState,
+    applyIncomingVodafoneCashState,
   ]);
 
   // Fetch ALL phones' orders for Supervisor Edition (authenticated with HMAC Bearer token)
   const fetchMasterOrders = useCallback(async () => {
     if (!isMasterUnlocked || !supervisorTokenRef.current) return;
+    const seq = ++masterFetchSeqRef.current;
+    const fetchStartedAtMs = Date.now();
     try {
       const res = await fetch('/api/orders?mode=master', {
         headers: {
           ...getSupervisorAuthHeaders(),
         },
       });
+      if (seq !== masterFetchSeqRef.current) return;
       if (res.status === 401) {
         handleSupervisorUnauthorized();
         return;
       }
       if (res.ok) {
         const data = await res.json();
+        if (seq !== masterFetchSeqRef.current) return;
         if (typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0) {
           applyClearEpoch(data.lastClearedAtMs);
         }
+        const serverDeletedIds = syncDeletedIdsFromServer(data.deletedOrderIds);
         const effectiveEpoch = Math.max(
           lastClearedAtMsRef.current,
           typeof data.lastClearedAtMs === 'number' ? data.lastClearedAtMs : 0
         );
-        if (Array.isArray(data.orders)) {
+        const isStaleComparedToLocalWrite =
+          fetchStartedAtMs < lastLocalMasterOrdersWriteMsRef.current;
+        if (Array.isArray(data.orders) && !isStaleComparedToLocalWrite) {
           const incomingOrdersUpdatedAt =
             typeof data.ordersUpdatedAt === 'number' ? data.ordersUpdatedAt : 0;
           const hasPersistedOrdersMutation =
             typeof data.hasPersistedOrdersMutation === 'boolean'
               ? data.hasPersistedOrdersMutation
               : data.orders.length > 0;
+          const nowMs = Date.now();
           persistMasterOrders((prev) => {
             const reconciled = reconcileMasterOrdersFromServer({
               currentOrders: prev,
@@ -1112,6 +1237,9 @@ export default function App() {
               hasPersistedOrdersMutation,
               effectiveClearEpochMs: effectiveEpoch,
               deletedOrderIds: deletedOrderIdsRef.current,
+              serverDeletedOrderIds: serverDeletedIds,
+              lastLocalOrdersWriteMs: lastLocalMasterOrdersWriteMsRef.current,
+              nowMs,
             });
             lastMasterOrdersUpdatedAtRef.current = reconciled.nextSyncedUpdatedAt;
             return reconciled.orders;
@@ -1141,6 +1269,16 @@ export default function App() {
             typeof data.syrianMenuUpdatedAt === 'number' ? data.syrianMenuUpdatedAt : 0
           );
         }
+        if (
+          typeof data.vodafoneCashNumber === 'string' ||
+          typeof data.vodafoneCashName === 'string'
+        ) {
+          applyIncomingVodafoneCashState(
+            typeof data.vodafoneCashNumber === 'string' ? data.vodafoneCashNumber : '',
+            typeof data.vodafoneCashName === 'string' ? data.vodafoneCashName : '',
+            typeof data.vodafoneCashUpdatedAt === 'number' ? data.vodafoneCashUpdatedAt : 0
+          );
+        }
       }
     } catch {
       // ignore offline fetch errors
@@ -1150,11 +1288,13 @@ export default function App() {
     getSupervisorAuthHeaders,
     handleSupervisorUnauthorized,
     applyClearEpoch,
+    syncDeletedIdsFromServer,
     persistMasterOrders,
     applyIncomingLockState,
     applyIncomingSessionStatus,
     applyIncomingDeliveryState,
     applyIncomingSyrianMenuState,
+    applyIncomingVodafoneCashState,
   ]);
 
   useEffect(() => {
@@ -1215,11 +1355,16 @@ export default function App() {
           deliveryUpdatedAt?: number;
           isSyrianMenuEnabled?: boolean;
           syrianMenuUpdatedAt?: number;
+          vodafoneCashNumber?: string;
+          vodafoneCashName?: string;
+          vodafoneCashUpdatedAt?: number;
           lastClearedAtMs?: number;
+          deletedOrderIds?: string[];
         };
         if (typeof parsed.lastClearedAtMs === 'number' && parsed.lastClearedAtMs > 0) {
           applyClearEpoch(parsed.lastClearedAtMs);
         }
+        syncDeletedIdsFromServer(parsed.deletedOrderIds);
         const incomingLockTs =
           typeof parsed.sessionStatusUpdatedAt === 'number' ? parsed.sessionStatusUpdatedAt : 0;
         if (
@@ -1254,6 +1399,16 @@ export default function App() {
             typeof parsed.syrianMenuUpdatedAt === 'number' ? parsed.syrianMenuUpdatedAt : 0
           );
         }
+        if (
+          typeof parsed.vodafoneCashNumber === 'string' ||
+          typeof parsed.vodafoneCashName === 'string'
+        ) {
+          applyIncomingVodafoneCashState(
+            typeof parsed.vodafoneCashNumber === 'string' ? parsed.vodafoneCashNumber : '',
+            typeof parsed.vodafoneCashName === 'string' ? parsed.vodafoneCashName : '',
+            typeof parsed.vodafoneCashUpdatedAt === 'number' ? parsed.vodafoneCashUpdatedAt : 0
+          );
+        }
         const isConnectedWithNewOrders =
           parsed.type === 'connected' &&
           Boolean(parsed.hasPersistedOrdersMutation) &&
@@ -1281,10 +1436,12 @@ export default function App() {
     fetchMasterOrders,
     isMasterUnlocked,
     applyClearEpoch,
+    syncDeletedIdsFromServer,
     applyIncomingLockState,
     applyIncomingSessionStatus,
     applyIncomingDeliveryState,
     applyIncomingSyrianMenuState,
+    applyIncomingVodafoneCashState,
   ]);
 
   const handleSelectEdition = (nextEdition: AppEdition) => {
@@ -1709,7 +1866,7 @@ export default function App() {
     setStudentOrderSubmittedMsg(null);
   };
 
-  // Explicit submission: ONLY here do student draft items get published to Supervisor (Express API + optional Firestore + local persistent vault)
+  // Explicit submission: ONLY here do student draft items get published to Supervisor atomically in a single request
   const handleSubmitStudentOrdersToSupervisor = async () => {
     if (isOrdersLocked || !canModifyOrdersInSession(sessionStatus)) {
       setStatusBanner('الطلبات مقفولة حالياً من المشرف — لا يمكن إرسال طلبات جديدة.');
@@ -1746,6 +1903,10 @@ export default function App() {
         isDeliveryExempt: isCurrentStudentDeliveryExempt,
       }));
 
+      // Guard against concurrent background fetches while submitting
+      lastLocalStudentOrdersWriteMsRef.current = Date.now();
+      studentFetchSeqRef.current += 1;
+
       // 1. Move drafts -> persistent local sent vault (stays saved until Supervisor clicks "مسح الكل")
       persistSentVault(finalOrders);
       persistDrafts([]);
@@ -1761,39 +1922,28 @@ export default function App() {
         }
       }
 
-      // 3. Persist to Express / Vercel backend API
+      // 3. Persist atomically in ONE request to Express / Vercel backend API
       try {
-        for (const ord of finalOrders) {
-          await fetch('/api/orders', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              id: ord.id,
-              deviceId,
-              roommateName: ord.roommateName,
-              roomNumber: ord.roomNumber,
-              itemName: ord.itemName,
-              normalizedItemKey: ord.normalizedItemKey,
-              category: ord.category,
-              quantity: ord.quantity,
-              unitPrice: ord.unitPrice,
-              paymentMethod: ord.paymentMethod,
-              cashPaidAmount: ord.cashPaidAmount,
-              isDeliveryExempt: Boolean(ord.isDeliveryExempt),
-              notes: ord.notes,
-              createdAt: ord.createdAt,
-            }),
-          });
-        }
-        await fetch('/api/orders/student-payment', {
+        const res = await fetch('/api/orders/batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             deviceId,
+            orders: finalOrders,
             paymentMethod: studentPaymentMethod,
             totalCashPaidAmount: effectiveTotalCash,
           }),
         });
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { ordersUpdatedAt?: number };
+          if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
+            lastMasterOrdersUpdatedAtRef.current = Math.max(
+              lastMasterOrdersUpdatedAtRef.current,
+              data.ordersUpdatedAt
+            );
+          }
+          lastLocalStudentOrdersWriteMsRef.current = Date.now();
+        }
       } catch {
         // ignore network errors — order remains persisted in local vault
       }
@@ -1852,6 +2002,9 @@ export default function App() {
       return;
     }
 
+    lastLocalStudentOrdersWriteMsRef.current = Date.now();
+    studentFetchSeqRef.current += 1;
+
     const updatedList = combinedMySentOrders.map((o) =>
       o.id === orderId ? { ...o, quantity: clamped, updatedAt: new Date().toISOString() } : o
     );
@@ -1898,6 +2051,12 @@ export default function App() {
     const itemIds = summary.items.map((i) => i.id);
     const nowIso = new Date().toISOString();
     const hasPendingChange = summary.paymentMethod === 'cash' && summary.changeDue > 0;
+    const itemIdSet = new Set(itemIds);
+
+    lastLocalMasterOrdersWriteMsRef.current = Date.now();
+    lastLocalStudentOrdersWriteMsRef.current = Date.now();
+    masterFetchSeqRef.current += 1;
+    studentFetchSeqRef.current += 1;
 
     if (firebaseOptedIn && firebaseModuleRef.current) {
       for (const item of summary.items) {
@@ -1907,9 +2066,9 @@ export default function App() {
       }
     }
 
-    persistMasterOrders((prev) =>
-      prev.map((o) =>
-        itemIds.includes(o.id)
+    const applyPaidState = (list: RoommateOrderItem[]) =>
+      list.map((o) =>
+        itemIdSet.has(o.id)
           ? {
               ...o,
               isPaid: true,
@@ -1917,20 +2076,12 @@ export default function App() {
               updatedAt: nowIso,
             }
           : o
-      )
-    );
+      );
 
-    setMyStudentOrders((prev) =>
-      prev.map((o) =>
-        itemIds.includes(o.id)
-          ? {
-              ...o,
-              isPaid: true,
-              isChangeReturned: !hasPendingChange,
-              updatedAt: nowIso,
-            }
-          : o
-      )
+    persistMasterOrders(applyPaidState);
+    setMyStudentOrders(applyPaidState);
+    persistSentVault((prev) =>
+      prev.some((o) => itemIdSet.has(o.id)) ? applyPaidState(prev) : prev
     );
 
     try {
@@ -1943,9 +2094,24 @@ export default function App() {
         body: JSON.stringify({
           orderIds: itemIds,
           action: 'mark_paid',
+          isChangeReturned: !hasPendingChange,
+          orderSnapshots: summary.items,
         }),
       });
-      if (res.status === 401) handleSupervisorUnauthorized();
+      if (res.status === 401) {
+        handleSupervisorUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { ordersUpdatedAt?: number };
+        if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
+          lastMasterOrdersUpdatedAtRef.current = Math.max(
+            lastMasterOrdersUpdatedAtRef.current,
+            data.ordersUpdatedAt
+          );
+        }
+        lastLocalMasterOrdersWriteMsRef.current = Date.now();
+      }
     } catch {
       // ignore
     }
@@ -1958,6 +2124,7 @@ export default function App() {
   ) => {
     const itemIds = summary.items.map((i) => i.id);
     if (itemIds.length === 0) return;
+    const itemIdSet = new Set(itemIds);
     const nowIso = new Date().toISOString();
     const cleanChange =
       Number.isFinite(rawChangeAmount) && rawChangeAmount > 0
@@ -1968,6 +2135,11 @@ export default function App() {
         ? Math.round((summary.totalRequired + cleanChange) * 100) / 100
         : 0;
     const firstId = summary.items[0].id;
+
+    lastLocalMasterOrdersWriteMsRef.current = Date.now();
+    lastLocalStudentOrdersWriteMsRef.current = Date.now();
+    masterFetchSeqRef.current += 1;
+    studentFetchSeqRef.current += 1;
 
     if (firebaseOptedIn && firebaseModuleRef.current) {
       for (const item of summary.items) {
@@ -1981,7 +2153,7 @@ export default function App() {
 
     const applyLocalChange = (list: RoommateOrderItem[]) =>
       list.map((o) => {
-        if (!itemIds.includes(o.id)) return o;
+        if (!itemIdSet.has(o.id)) return o;
         return {
           ...o,
           isPaid: true,
@@ -1993,6 +2165,9 @@ export default function App() {
 
     persistMasterOrders(applyLocalChange);
     setMyStudentOrders(applyLocalChange);
+    persistSentVault((prev) =>
+      prev.some((o) => itemIdSet.has(o.id)) ? applyLocalChange(prev) : prev
+    );
 
     try {
       const res = await fetch('/api/orders/settle-roommate', {
@@ -2006,9 +2181,23 @@ export default function App() {
           action: cleanChange === 0 ? 'return_change' : 'set_change',
           totalRequired: summary.totalRequired,
           changeAmount: cleanChange,
+          orderSnapshots: summary.items,
         }),
       });
-      if (res.status === 401) handleSupervisorUnauthorized();
+      if (res.status === 401) {
+        handleSupervisorUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { ordersUpdatedAt?: number };
+        if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
+          lastMasterOrdersUpdatedAtRef.current = Math.max(
+            lastMasterOrdersUpdatedAtRef.current,
+            data.ordersUpdatedAt
+          );
+        }
+        lastLocalMasterOrdersWriteMsRef.current = Date.now();
+      }
     } catch {
       // ignore
     }
@@ -2034,6 +2223,14 @@ export default function App() {
     const { updatedOrders, addedOrders, deletedOrderIds } = result;
     const deletedSet = new Set(deletedOrderIds);
     const updatedById = new Map(updatedOrders.map((o) => [o.id, o]));
+
+    lastLocalMasterOrdersWriteMsRef.current = Date.now();
+    lastLocalStudentOrdersWriteMsRef.current = Date.now();
+    masterFetchSeqRef.current += 1;
+    studentFetchSeqRef.current += 1;
+    if (deletedOrderIds.length > 0) {
+      markOrdersDeletedLocally(deletedOrderIds);
+    }
 
     if (firebaseOptedIn && firebaseModuleRef.current) {
       for (const delId of deletedOrderIds) {
@@ -2066,55 +2263,41 @@ export default function App() {
       if (!touchesMine) return prev;
       return applyListUpdate(prev);
     });
+    persistSentVault((prev) => {
+      const touchesMine = prev.some(
+        (o) => deletedSet.has(o.id) || updatedById.has(o.id)
+      );
+      if (!touchesMine) return prev;
+      return applyListUpdate(prev);
+    });
 
-    // 3. Persist to authenticated backend API
+    // 3. Persist atomically in ONE request to authenticated backend API
     try {
-      const authHeaders = getSupervisorAuthHeaders();
-      const responses = await Promise.all([
-        ...deletedOrderIds.map((delId) =>
-          fetch(`/api/orders/${encodeURIComponent(delId)}`, {
-            method: 'DELETE',
-            headers: {
-              'Content-Type': 'application/json',
-              ...authHeaders,
-            },
-          })
-        ),
-        ...updatedOrders.map((item) =>
-          fetch(`/api/orders/${encodeURIComponent(item.id)}`, {
-            method: 'PATCH',
-            headers: {
-              'Content-Type': 'application/json',
-              ...authHeaders,
-            },
-            body: JSON.stringify({
-              roommateName: item.roommateName,
-              roomNumber: item.roomNumber,
-              itemName: item.itemName,
-              normalizedItemKey: item.normalizedItemKey,
-              quantity: item.quantity,
-              unitPrice: item.unitPrice,
-              paymentMethod: item.paymentMethod,
-              cashPaidAmount: item.cashPaidAmount,
-              isPaid: item.isPaid,
-              isChangeReturned: item.isChangeReturned,
-            }),
-          })
-        ),
-        ...addedOrders.map((item) =>
-          fetch('/api/orders', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...authHeaders,
-            },
-            body: JSON.stringify(item),
-          })
-        ),
-      ]);
-      if (responses.some((r) => r.status === 401)) {
+      const res = await fetch('/api/orders/supervisor-edit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
+        body: JSON.stringify({
+          deletedOrderIds,
+          updatedOrders,
+          addedOrders,
+        }),
+      });
+      if (res.status === 401) {
         handleSupervisorUnauthorized();
         return;
+      }
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { ordersUpdatedAt?: number };
+        if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
+          lastMasterOrdersUpdatedAtRef.current = Math.max(
+            lastMasterOrdersUpdatedAtRef.current,
+            data.ordersUpdatedAt
+          );
+        }
+        lastLocalMasterOrdersWriteMsRef.current = Date.now();
       }
     } catch {
       // ignore offline backend errors — localStorage already synced
@@ -2129,7 +2312,13 @@ export default function App() {
     targetDeliveredState: boolean
   ) => {
     const itemIds = summary.items.map((i) => i.id);
+    const itemIdSet = new Set(itemIds);
     const nowIso = new Date().toISOString();
+
+    lastLocalMasterOrdersWriteMsRef.current = Date.now();
+    lastLocalStudentOrdersWriteMsRef.current = Date.now();
+    masterFetchSeqRef.current += 1;
+    studentFetchSeqRef.current += 1;
 
     if (firebaseOptedIn && firebaseModuleRef.current) {
       for (const item of summary.items) {
@@ -2139,28 +2328,21 @@ export default function App() {
       }
     }
 
-    persistMasterOrders((prev) =>
-      prev.map((o) =>
-        itemIds.includes(o.id)
+    const applyDelivered = (list: RoommateOrderItem[]) =>
+      list.map((o) =>
+        itemIdSet.has(o.id)
           ? {
               ...o,
               isDelivered: targetDeliveredState,
               updatedAt: nowIso,
             }
           : o
-      )
-    );
+      );
 
-    setMyStudentOrders((prev) =>
-      prev.map((o) =>
-        itemIds.includes(o.id)
-          ? {
-              ...o,
-              isDelivered: targetDeliveredState,
-              updatedAt: nowIso,
-            }
-          : o
-      )
+    persistMasterOrders(applyDelivered);
+    setMyStudentOrders(applyDelivered);
+    persistSentVault((prev) =>
+      prev.some((o) => itemIdSet.has(o.id)) ? applyDelivered(prev) : prev
     );
 
     try {
@@ -2173,9 +2355,23 @@ export default function App() {
         body: JSON.stringify({
           orderIds: itemIds,
           targetDeliveredState,
+          orderSnapshots: summary.items,
         }),
       });
-      if (res.status === 401) handleSupervisorUnauthorized();
+      if (res.status === 401) {
+        handleSupervisorUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { ordersUpdatedAt?: number };
+        if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
+          lastMasterOrdersUpdatedAtRef.current = Math.max(
+            lastMasterOrdersUpdatedAtRef.current,
+            data.ordersUpdatedAt
+          );
+        }
+        lastLocalMasterOrdersWriteMsRef.current = Date.now();
+      }
     } catch {
       // ignore
     }
@@ -2187,6 +2383,9 @@ export default function App() {
   ) => {
     const nowIso = new Date().toISOString();
     const matching = combinedAllOrders.filter((o) => o.normalizedItemKey === normalizedKey);
+
+    lastLocalMasterOrdersWriteMsRef.current = Date.now();
+    masterFetchSeqRef.current += 1;
 
     if (firebaseOptedIn && firebaseModuleRef.current) {
       for (const ord of matching) {
@@ -2214,9 +2413,80 @@ export default function App() {
         body: JSON.stringify({
           normalizedKey,
           targetPurchasedState,
+          orderSnapshots: matching,
         }),
       });
-      if (res.status === 401) handleSupervisorUnauthorized();
+      if (res.status === 401) {
+        handleSupervisorUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { ordersUpdatedAt?: number };
+        if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
+          lastMasterOrdersUpdatedAtRef.current = Math.max(
+            lastMasterOrdersUpdatedAtRef.current,
+            data.ordersUpdatedAt
+          );
+        }
+        lastLocalMasterOrdersWriteMsRef.current = Date.now();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteOrdersBatch = async (orderIds: string[]) => {
+    if (orderIds.length === 0) return;
+    const isSupervisor = edition === 'master' && isMasterUnlocked;
+    if (!isSupervisor) {
+      for (const id of orderIds) {
+        await handleDeleteOrder(id);
+      }
+      return;
+    }
+
+    const deleteSet = new Set(orderIds);
+    lastLocalMasterOrdersWriteMsRef.current = Date.now();
+    lastLocalStudentOrdersWriteMsRef.current = Date.now();
+    masterFetchSeqRef.current += 1;
+    studentFetchSeqRef.current += 1;
+
+    setDeleteOrderSignal((prev) => prev + 1);
+    markOrdersDeletedLocally(orderIds);
+    persistSentVault((prev) => prev.filter((o) => !deleteSet.has(o.id)));
+    setMyStudentOrders((prev) => prev.filter((o) => !deleteSet.has(o.id)));
+    persistMasterOrders((prev) => prev.filter((o) => !deleteSet.has(o.id)));
+    setFirestoreMasterOrders((prev) => prev.filter((o) => !deleteSet.has(o.id)));
+
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      for (const id of orderIds) {
+        void firebaseModuleRef.current.deleteOrderItemFromFirestore(id);
+      }
+    }
+
+    try {
+      const res = await fetch('/api/orders/delete-batch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
+        body: JSON.stringify({ orderIds }),
+      });
+      if (res.status === 401) {
+        handleSupervisorUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { ordersUpdatedAt?: number };
+        if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
+          lastMasterOrdersUpdatedAtRef.current = Math.max(
+            lastMasterOrdersUpdatedAtRef.current,
+            data.ordersUpdatedAt
+          );
+        }
+        lastLocalMasterOrdersWriteMsRef.current = Date.now();
+      }
     } catch {
       // ignore
     }
@@ -2252,6 +2522,13 @@ export default function App() {
       return;
     }
 
+    if (isSupervisor) {
+      lastLocalMasterOrdersWriteMsRef.current = Date.now();
+      masterFetchSeqRef.current += 1;
+    }
+    lastLocalStudentOrdersWriteMsRef.current = Date.now();
+    studentFetchSeqRef.current += 1;
+
     setDeleteOrderSignal((prev) => prev + 1);
     markOrderDeletedLocally(orderId);
     const remainingSentOrders = combinedMySentOrders.filter((o) => o.id !== orderId);
@@ -2276,6 +2553,19 @@ export default function App() {
       );
       if (isSupervisor && res.status === 401) {
         handleSupervisorUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { ordersUpdatedAt?: number };
+        if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
+          lastMasterOrdersUpdatedAtRef.current = Math.max(
+            lastMasterOrdersUpdatedAtRef.current,
+            data.ordersUpdatedAt
+          );
+        }
+        if (isSupervisor) {
+          lastLocalMasterOrdersWriteMsRef.current = Date.now();
+        }
       }
     } catch {
       // ignore
@@ -2497,6 +2787,60 @@ export default function App() {
     }
   };
 
+  const handleUpdateVodafoneCashSettings = async (nextNumber: string, nextName: string) => {
+    const cleanNumber = sanitizeTextInput(
+      toEnglishDigits(nextNumber || '').replace(/[^0-9+\-\s]/g, ''),
+      24
+    ).trim();
+    const cleanName = sanitizeTextInput(nextName || '', 60).trim();
+    const nowMs = Math.max(Date.now(), lastVodafoneUpdatedAtMsRef.current + 1);
+    lastLocalVodafoneWriteMsRef.current = nowMs;
+    lastVodafoneUpdatedAtMsRef.current = nowMs;
+    setVodafoneCashNumber(cleanNumber);
+    setVodafoneCashName(cleanName);
+    try {
+      localStorage.setItem('sakan_vodafone_cash_number_v1', cleanNumber);
+      localStorage.setItem('sakan_vodafone_cash_name_v1', cleanName);
+      localStorage.setItem('sakan_vodafone_cash_updated_at_v1', String(nowMs));
+    } catch {
+      // ignore
+    }
+    if (firebaseOptedIn && firebaseModuleRef.current) {
+      void firebaseModuleRef.current.updateSessionConfigInFirestore({
+        vodafoneCashNumber: cleanNumber,
+        vodafoneCashName: cleanName,
+      });
+    }
+
+    try {
+      const res = await fetch('/api/orders/vodafone-cash', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSupervisorAuthHeaders(),
+        },
+        body: JSON.stringify({
+          number: cleanNumber,
+          name: cleanName,
+          updatedAtMs: nowMs,
+        }),
+      });
+      if (res.status === 401) {
+        handleSupervisorUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        setStatusBanner(
+          cleanNumber
+            ? `تم حفظ رقم فودافون كاش للطلاب: ${cleanNumber}${cleanName ? ` (${cleanName})` : ''} ✅`
+            : 'تم تحديث بيانات فودافون كاش ✅'
+        );
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const handleStudentUpdateProfile = (newName: string, newRoom: DormRoom) => {
     const cleanName = sanitizeTextInput(newName, 60);
     const cleanRoom = (normalizeDormRoomInput(newRoom) || newRoom) as DormRoom;
@@ -2560,6 +2904,10 @@ export default function App() {
   const handleClearAllOrders = async () => {
     const clearedAtMs = Date.now();
     const allIds = combinedAllOrders.map((o) => o.id);
+    lastLocalMasterOrdersWriteMsRef.current = clearedAtMs;
+    lastLocalStudentOrdersWriteMsRef.current = clearedAtMs;
+    masterFetchSeqRef.current += 1;
+    studentFetchSeqRef.current += 1;
     if (firebaseOptedIn && firebaseModuleRef.current) {
       for (const id of allIds) {
         void firebaseModuleRef.current.deleteOrderItemFromFirestore(id);
@@ -2736,6 +3084,9 @@ export default function App() {
           onUpdateDeliverySettings={handleUpdateDeliverySettings}
           isSyrianMenuEnabled={isSyrianMenuEnabled}
           onToggleSyrianMenu={handleToggleSyrianMenu}
+          vodafoneCashNumber={vodafoneCashNumber}
+          vodafoneCashName={vodafoneCashName}
+          onUpdateVodafoneCashSettings={handleUpdateVodafoneCashSettings}
         />
       )}
 
@@ -3259,13 +3610,58 @@ export default function App() {
                           </div>
                         </div>
                       ) : (
-                        <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <span className="text-slate-600 font-medium">
-                            المطلوب تحويله فودافون كاش للمشرف عن كل طلباتك:
-                          </span>
-                          <span className="font-bold font-mono tabular-nums text-rose-700">
-                            {myTotalRequired} ج.م
-                          </span>
+                        <div className="pt-2 border-t border-slate-200/80 space-y-2.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-slate-600 font-medium">
+                              المطلوب تحويله فودافون كاش للمشرف عن كل طلباتك:
+                            </span>
+                            <span className="font-bold font-mono tabular-nums text-rose-700">
+                              {myTotalRequired} ج.م
+                            </span>
+                          </div>
+
+                          <div
+                            id="student-vodafone-cash-info"
+                            className="p-3 rounded-xl bg-rose-50 border border-rose-200 space-y-1.5"
+                          >
+                            {vodafoneCashNumber ? (
+                              <>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-bold text-rose-900">
+                                    📱 حوّل على رقم فودافون كاش:
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      dir="ltr"
+                                      className="font-mono tabular-nums text-sm font-extrabold text-rose-800 bg-white px-2.5 py-0.5 rounded-lg border border-rose-200"
+                                    >
+                                      {vodafoneCashNumber}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard?.writeText(vodafoneCashNumber).catch(() => {});
+                                        setCopiedVodafoneRecently(true);
+                                        window.setTimeout(() => setCopiedVodafoneRecently(false), 2000);
+                                      }}
+                                      className="min-h-[28px] px-2.5 py-1 text-[11px] font-bold bg-rose-700 hover:bg-rose-600 text-white rounded-lg transition-colors cursor-pointer"
+                                    >
+                                      {copiedVodafoneRecently ? 'تم النسخ ✓' : 'نسخ الرقم'}
+                                    </button>
+                                  </div>
+                                </div>
+                                {vodafoneCashName && (
+                                  <div className="text-xs font-bold text-rose-950">
+                                    باسم: <span className="font-extrabold">{vodafoneCashName}</span>
+                                  </div>
+                                )}
+                              </>
+                            ) : (
+                              <div className="text-[11px] font-semibold text-rose-800">
+                                لم يقم المشرف بإضافة رقم فودافون كاش بعد — اسأله على الرقم قبل التحويل.
+                              </div>
+                            )}
+                          </div>
                         </div>
                       )}
 
@@ -3402,6 +3798,7 @@ export default function App() {
                   onEditRoommateOrders={handleSupervisorEditStudentOrders}
                   isSyrianMenuEnabled={isSyrianMenuEnabled}
                   onDeleteOrder={handleDeleteOrder}
+                  onDeleteOrdersBatch={handleDeleteOrdersBatch}
                 />
 
                 <StudentDeliveryView

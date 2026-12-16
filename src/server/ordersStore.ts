@@ -25,7 +25,11 @@ export interface PersistedAppState {
   deliveryUpdatedAt: number;
   isSyrianMenuEnabled: boolean;
   syrianMenuUpdatedAt: number;
+  vodafoneCashNumber: string;
+  vodafoneCashName: string;
+  vodafoneCashUpdatedAt: number;
   lastClearedAtMs: number;
+  deletedOrderIds: string[];
 }
 
 function getPaths(runtimeDir: string = DEFAULT_RUNTIME_DATA_DIR) {
@@ -36,7 +40,9 @@ function getPaths(runtimeDir: string = DEFAULT_RUNTIME_DATA_DIR) {
     sessionStatus: path.join(runtimeDir, 'session-status.json'),
     delivery: path.join(runtimeDir, 'delivery.json'),
     syrianMenu: path.join(runtimeDir, 'syrian-menu.json'),
+    vodafoneCash: path.join(runtimeDir, 'vodafone-cash.json'),
     clearEpoch: path.join(runtimeDir, 'clear-epoch.json'),
+    deletedIds: path.join(runtimeDir, 'deleted-ids.json'),
     vapid: path.join(runtimeDir, 'vapid.json'),
     subscriptions: path.join(runtimeDir, 'push-subscriptions.json'),
     otpStore: path.join(runtimeDir, 'otp-store.json'),
@@ -221,6 +227,35 @@ export function savePersistedSyrianMenuState(
   writeJson(getPaths(runtimeDir).syrianMenu, { enabled: Boolean(enabled), updatedAt });
 }
 
+export function loadPersistedVodafoneCashState(runtimeDir?: string): {
+  number: string;
+  name: string;
+  updatedAt: number;
+} {
+  const parsed = readJson<{ number?: unknown; name?: unknown; updatedAt?: unknown }>(
+    getPaths(runtimeDir).vodafoneCash,
+    {}
+  );
+  return {
+    number: typeof parsed?.number === 'string' ? parsed.number.trim() : '',
+    name: typeof parsed?.name === 'string' ? parsed.name.trim() : '',
+    updatedAt: Number.isFinite(Number(parsed?.updatedAt)) ? Number(parsed.updatedAt) : 0,
+  };
+}
+
+export function savePersistedVodafoneCashState(
+  number: string,
+  name: string,
+  updatedAt: number,
+  runtimeDir?: string
+): void {
+  writeJson(getPaths(runtimeDir).vodafoneCash, {
+    number: typeof number === 'string' ? number.trim() : '',
+    name: typeof name === 'string' ? name.trim() : '',
+    updatedAt,
+  });
+}
+
 export function loadPersistedClearEpoch(runtimeDir?: string): number {
   const parsed = readJson<{ clearedAtMs?: unknown }>(getPaths(runtimeDir).clearEpoch, {});
   const ts = Number(parsed?.clearedAtMs);
@@ -229,6 +264,34 @@ export function loadPersistedClearEpoch(runtimeDir?: string): number {
 
 export function savePersistedClearEpoch(clearedAtMs: number, runtimeDir?: string): void {
   writeJson(getPaths(runtimeDir).clearEpoch, { clearedAtMs });
+}
+
+export function loadPersistedDeletedIds(runtimeDir?: string): string[] {
+  const parsed = readJson<{ ids?: unknown }>(getPaths(runtimeDir).deletedIds, {});
+  if (!Array.isArray(parsed?.ids)) return [];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const raw of parsed.ids) {
+    const id = typeof raw === 'string' ? raw.trim() : String(raw || '').trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      clean.push(id);
+    }
+  }
+  return clean.slice(-500);
+}
+
+export function savePersistedDeletedIds(ids: string[], runtimeDir?: string): void {
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const raw of ids) {
+    const id = typeof raw === 'string' ? raw.trim() : String(raw || '').trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      clean.push(id);
+    }
+  }
+  writeJson(getPaths(runtimeDir).deletedIds, { ids: clean.slice(-500) });
 }
 
 export function loadFullAppState(runtimeDir?: string): PersistedAppState {
@@ -240,12 +303,16 @@ export function loadFullAppState(runtimeDir?: string): PersistedAppState {
   const sessionStatusUpdatedAt = Math.max(statusRec.updatedAt, lockRec.updatedAt);
   const delivery = loadPersistedDeliveryState(runtimeDir);
   const syrian = loadPersistedSyrianMenuState(runtimeDir);
+  const vodafone = loadPersistedVodafoneCashState(runtimeDir);
   const clearEpoch = loadPersistedClearEpoch(runtimeDir);
+  const deletedOrderIds = loadPersistedDeletedIds(runtimeDir);
+  const deletedSet = new Set(deletedOrderIds);
+  const activeOrders = ordersRec.orders.filter((o) => !deletedSet.has(o.id));
   const ordersUpdatedAt = Math.max(ordersRec.updatedAt, clearEpoch);
   return {
-    orders: ordersRec.orders,
+    orders: activeOrders,
     ordersUpdatedAt,
-    hasPersistedOrdersMutation: ordersRec.exists || clearEpoch > 0,
+    hasPersistedOrdersMutation: ordersRec.exists || clearEpoch > 0 || deletedOrderIds.length > 0,
     sessionStatus,
     isOrdersLocked,
     sessionStatusUpdatedAt,
@@ -254,7 +321,11 @@ export function loadFullAppState(runtimeDir?: string): PersistedAppState {
     deliveryUpdatedAt: delivery.updatedAt,
     isSyrianMenuEnabled: syrian.enabled,
     syrianMenuUpdatedAt: syrian.updatedAt,
+    vodafoneCashNumber: vodafone.number,
+    vodafoneCashName: vodafone.name,
+    vodafoneCashUpdatedAt: vodafone.updatedAt,
     lastClearedAtMs: clearEpoch,
+    deletedOrderIds,
   };
 }
 
