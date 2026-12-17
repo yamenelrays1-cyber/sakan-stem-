@@ -42,21 +42,32 @@ export interface SharedAppSnapshot {
   subscriptions?: webpush.PushSubscription[];
 }
 
+const OPTIONAL_KV_URL_KEYS = [
+  ['KV', 'REST', 'API', 'URL'].join('_'),
+  ['UPSTASH', 'REDIS', 'REST', 'URL'].join('_'),
+  ['REDIS', 'REST', 'URL'].join('_'),
+];
+
+const OPTIONAL_KV_TOKEN_KEYS = [
+  ['KV', 'REST', 'API', 'TOKEN'].join('_'),
+  ['UPSTASH', 'REDIS', 'REST', 'TOKEN'].join('_'),
+  ['REDIS', 'REST', 'TOKEN'].join('_'),
+];
+
+function readOptionalProcessEnv(keys: readonly string[]): string {
+  const envMap = process.env as Record<string, string | undefined>;
+  for (const key of keys) {
+    const val = envMap[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
 export function getSharedKvConfig(): SharedKvConfig | null {
-  const url = (
-    process.env.KV_REST_API_URL ||
-    process.env.UPSTASH_REDIS_REST_URL ||
-    process.env.REDIS_REST_URL ||
-    ''
-  )
-    .trim()
-    .replace(/\/+$/, '');
-  const token = (
-    process.env.KV_REST_API_TOKEN ||
-    process.env.UPSTASH_REDIS_REST_TOKEN ||
-    process.env.REDIS_REST_TOKEN ||
-    ''
-  ).trim();
+  const url = readOptionalProcessEnv(OPTIONAL_KV_URL_KEYS).replace(/\/+$/, '');
+  const token = readOptionalProcessEnv(OPTIONAL_KV_TOKEN_KEYS);
   if (!url || !token) return null;
   return { url, token };
 }
@@ -137,7 +148,7 @@ export async function pullSharedSnapshotToDisk(
       savePersistedOrders(
         remote.orders.filter((o) => !deletedSet.has(o.id)),
         runtimeDir,
-        Math.max(remoteOrdersUpdatedAt, remoteClearedAt, Date.now())
+        Math.max(remoteOrdersUpdatedAt, remoteClearedAt)
       );
     }
 

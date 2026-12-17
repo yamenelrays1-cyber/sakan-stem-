@@ -36,9 +36,11 @@ interface OrderFormCardProps {
   savedStudentRoom?: DormRoom | '';
   savedStudentEmail?: string;
   ordersCount?: number;
+  draftOrdersCount?: number;
   studentOrders?: RoommateOrderItem[];
   deleteSignal?: number;
   onEditStudentProfile?: () => void;
+  onJumpToSubmit?: () => void;
   onDecrementSyrianItem?: (itemName: string) => Promise<void> | void;
   onAddOrder: (orderData: {
     roommateName: string;
@@ -64,8 +66,10 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
   savedStudentName,
   savedStudentRoom,
   ordersCount = 0,
+  draftOrdersCount = 0,
   studentOrders = [],
   deleteSignal = 0,
+  onJumpToSubmit,
   onDecrementSyrianItem,
   onAddOrder,
 }) => {
@@ -555,6 +559,26 @@ export const OrderFormCard: React.FC<OrderFormCardProps> = ({
             {validationError && (
               <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800">
                 {validationError}
+              </div>
+            )}
+
+            {draftOrdersCount > 0 && !isOrdersLocked && (
+              <div
+                id="syrian-drafts-reminder"
+                className="p-3 rounded-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span className="text-xs font-bold text-amber-900">
+                  ⏳ معاك {draftOrdersCount} صنف في القائمة لسه متبعتوش للمشرف
+                </span>
+                {onJumpToSubmit && (
+                  <button
+                    type="button"
+                    onClick={onJumpToSubmit}
+                    className="min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold transition-colors cursor-pointer"
+                  >
+                    اكمل واضغط إرسال للمشرف ↓
+                  </button>
+                )}
               </div>
             )}
           </div>

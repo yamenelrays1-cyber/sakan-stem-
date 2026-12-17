@@ -297,12 +297,15 @@ export default function App() {
       readStoredClearEpoch()
     ).filter((o) => !deleted.has(o.id));
   });
+  const masterAllOrdersRef = useRef<RoommateOrderItem[]>(masterAllOrders);
+  masterAllOrdersRef.current = masterAllOrders;
   const [firestoreMasterOrders, setFirestoreMasterOrders] = useState<RoommateOrderItem[]>([]);
 
   const [savedStudentName, setSavedStudentName] = useState<string>(getSavedStudentName);
   const [savedStudentRoom, setSavedStudentRoom] = useState<DormRoom | ''>(getSavedStudentRoom);
   const [savedStudentEmail, setSavedStudentEmail] = useState<string>(getSavedStudentEmail);
   const [studentOrderSubmittedMsg, setStudentOrderSubmittedMsg] = useState<string | null>(null);
+  const [submitOrderError, setSubmitOrderError] = useState<string | null>(null);
 
   const [edition, setEdition] = useState<AppEdition>(getInitialEditionFromUrl);
   const [showEntryScreen, setShowEntryScreen] = useState<boolean>(() => {
@@ -315,6 +318,8 @@ export default function App() {
     return false;
   });
   const [isMasterUnlocked, setIsMasterUnlocked] = useState(false);
+  const [isSupervisorNeedsSetup, setIsSupervisorNeedsSetup] = useState(false);
+  const [supervisorConfirmPasscode, setSupervisorConfirmPasscode] = useState('');
   const [supervisorToken, setSupervisorToken] = useState<string | null>(null);
   const supervisorTokenRef = useRef<string | null>(null);
   supervisorTokenRef.current = supervisorToken;
@@ -1228,22 +1233,20 @@ export default function App() {
               ? data.hasPersistedOrdersMutation
               : data.orders.length > 0;
           const nowMs = Date.now();
-          persistMasterOrders((prev) => {
-            const reconciled = reconcileMasterOrdersFromServer({
-              currentOrders: prev,
-              incomingOrders: data.orders,
-              incomingOrdersUpdatedAt,
-              lastSyncedUpdatedAt: lastMasterOrdersUpdatedAtRef.current,
-              hasPersistedOrdersMutation,
-              effectiveClearEpochMs: effectiveEpoch,
-              deletedOrderIds: deletedOrderIdsRef.current,
-              serverDeletedOrderIds: serverDeletedIds,
-              lastLocalOrdersWriteMs: lastLocalMasterOrdersWriteMsRef.current,
-              nowMs,
-            });
-            lastMasterOrdersUpdatedAtRef.current = reconciled.nextSyncedUpdatedAt;
-            return reconciled.orders;
+          const reconciled = reconcileMasterOrdersFromServer({
+            currentOrders: masterAllOrdersRef.current,
+            incomingOrders: data.orders,
+            incomingOrdersUpdatedAt,
+            lastSyncedUpdatedAt: lastMasterOrdersUpdatedAtRef.current,
+            hasPersistedOrdersMutation,
+            effectiveClearEpochMs: effectiveEpoch,
+            deletedOrderIds: deletedOrderIdsRef.current,
+            serverDeletedOrderIds: serverDeletedIds,
+            lastLocalOrdersWriteMs: lastLocalMasterOrdersWriteMsRef.current,
+            nowMs,
           });
+          lastMasterOrdersUpdatedAtRef.current = reconciled.nextSyncedUpdatedAt;
+          persistMasterOrders(reconciled.orders);
         }
         const incomingLockTs =
           typeof data.sessionStatusUpdatedAt === 'number' ? data.sessionStatusUpdatedAt : 0;
@@ -1306,6 +1309,22 @@ export default function App() {
       fetchMasterOrders();
     }
   }, [edition, isMasterUnlocked, supervisorToken, fetchMasterOrders]);
+
+  useEffect(() => {
+    if (edition !== 'master' || isMasterUnlocked || showEntryScreen) return;
+    let cancelled = false;
+    fetch('/api/supervisor/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { ok?: boolean; configured?: boolean } | null) => {
+        if (!cancelled && data && typeof data.configured === 'boolean') {
+          setIsSupervisorNeedsSetup(!data.configured);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [edition, isMasterUnlocked, showEntryScreen]);
 
   // Immediate resync when returning to app / focusing window
   useEffect(() => {
@@ -1588,28 +1607,54 @@ export default function App() {
       return;
     }
 
+    if (isSupervisorNeedsSetup) {
+      if (candidate.length < 6) {
+        setPasscodeError('باسورد المشرف يجب أن يكون 6 أحرف أو أرقام على الأقل.');
+        return;
+      }
+      const confirmVal = toEnglishDigits(supervisorConfirmPasscode).trim();
+      if (candidate !== confirmVal) {
+        setPasscodeError('كلمتا الباسورد غير متطابقتين.');
+        return;
+      }
+    }
+
     setIsSupervisorAuthLoading(true);
     setPasscodeError(null);
     try {
-      const res = await fetch('/api/supervisor/login', {
+      const endpoint = isSupervisorNeedsSetup ? '/api/supervisor/setup' : '/api/supervisor/login';
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: candidate }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         token?: string;
+        needsSetup?: boolean;
         error?: string;
       };
+      if (res.status === 412 || data.needsSetup) {
+        setIsSupervisorNeedsSetup(true);
+        setPasscodeError('لم يتم تعيين باسورد المشرف بعد — اكتب باسورد جديد (6 أحرف/أرقام على الأقل) واضغط حفظ ودخول.');
+        return;
+      }
+      if (isSupervisorNeedsSetup && res.status === 409) {
+        setIsSupervisorNeedsSetup(false);
+        setPasscodeError(data.error || 'تم تعيين باسورد المشرف بالفعل — أدخل الباسورد للدخول.');
+        return;
+      }
       if (!res.ok || !data.token) {
         setPasscodeError(data.error || 'باسورد المشرف غير صحيح.');
         return;
       }
       supervisorTokenRef.current = data.token;
       setSupervisorToken(data.token);
+      setIsSupervisorNeedsSetup(false);
       setIsMasterUnlocked(true);
       setPasscodeError(null);
       setPasscodeInput('');
+      setSupervisorConfirmPasscode('');
       if (firebaseOptedIn && firebaseModuleRef.current) {
         void firebaseModuleRef.current.ensureHouseMembershipInFirestore({
           personName: savedStudentName || 'مشرف السكن',
@@ -1864,17 +1909,21 @@ export default function App() {
 
     persistDrafts((prev) => mergeDraftItemIntoCart(prev, newDraftOrder));
     setStudentOrderSubmittedMsg(null);
+    setSubmitOrderError(null);
   };
 
-  // Explicit submission: ONLY here do student draft items get published to Supervisor atomically in a single request
+  // Explicit submission: ONLY transitions drafts -> sent & shows confirmation AFTER backend /api/orders/batch confirms receipt
   const handleSubmitStudentOrdersToSupervisor = async () => {
     if (isOrdersLocked || !canModifyOrdersInSession(sessionStatus)) {
-      setStatusBanner('الطلبات مقفولة حالياً من المشرف — لا يمكن إرسال طلبات جديدة.');
+      setSubmitOrderError('الطلبات مقفولة حالياً من المشرف — لا يمكن إرسال طلبات جديدة.');
+      setStudentOrderSubmittedMsg(null);
       return;
     }
     if (combinedMyStudentOrders.length === 0) return;
 
     setIsSubmittingToSupervisor(true);
+    setSubmitOrderError(null);
+    setStudentOrderSubmittedMsg(null);
     try {
       const num = Number(toEnglishDigits(studentPreparedInput));
       const validCash =
@@ -1903,49 +1952,64 @@ export default function App() {
         isDeliveryExempt: isCurrentStudentDeliveryExempt,
       }));
 
-      // Guard against concurrent background fetches while submitting
+      // Guard against concurrent background polls while submitting
       lastLocalStudentOrdersWriteMsRef.current = Date.now();
       studentFetchSeqRef.current += 1;
 
-      // 1. Move drafts -> persistent local sent vault (stays saved until Supervisor clicks "مسح الكل")
-      persistSentVault(finalOrders);
+      const res = await fetch('/api/orders/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId,
+          orders: finalOrders,
+          paymentMethod: studentPaymentMethod,
+          totalCashPaidAmount: effectiveTotalCash,
+        }),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        orders?: RoommateOrderItem[];
+        ordersUpdatedAt?: number;
+      };
+
+      if (!res.ok) {
+        setSubmitOrderError(
+          data.error ||
+            'تعذر وصول الطلب للمشرف — لم يتم مسح طلباتك من المسودة، تأكد من البيانات أو حاول مرة أخرى.'
+        );
+        if (res.status === 400 || res.status === 403) {
+          void fetchMyPhoneOrders();
+        }
+        return;
+      }
+
+      const serverSavedMap = new Map(
+        (Array.isArray(data.orders) ? data.orders : []).map((o) => [o.id, o])
+      );
+      const authoritativeOrders = finalOrders.map((ord) => serverSavedMap.get(ord.id) || ord);
+
+      if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
+        lastMasterOrdersUpdatedAtRef.current = Math.max(
+          lastMasterOrdersUpdatedAtRef.current,
+          data.ordersUpdatedAt
+        );
+      }
+      lastLocalStudentOrdersWriteMsRef.current = Date.now();
+
+      // Only commit sent vault & clear drafts AFTER server confirmed HTTP 2xx receipt
+      persistSentVault(authoritativeOrders);
       persistDrafts([]);
-      setMyStudentOrders(finalOrders);
-      for (const ord of finalOrders) {
+      setMyStudentOrders(authoritativeOrders);
+      for (const ord of authoritativeOrders) {
         deletedOrderIdsRef.current.delete(ord.id);
       }
 
-      // 2. Optional Firebase Firestore publish (only when opted in)
       if (firebaseOptedIn && firebaseModuleRef.current) {
-        for (const ord of finalOrders) {
+        for (const ord of authoritativeOrders) {
           void firebaseModuleRef.current.saveOrderItemToFirestore(ord);
         }
-      }
-
-      // 3. Persist atomically in ONE request to Express / Vercel backend API
-      try {
-        const res = await fetch('/api/orders/batch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            deviceId,
-            orders: finalOrders,
-            paymentMethod: studentPaymentMethod,
-            totalCashPaidAmount: effectiveTotalCash,
-          }),
-        });
-        if (res.ok) {
-          const data = (await res.json().catch(() => ({}))) as { ordersUpdatedAt?: number };
-          if (typeof data.ordersUpdatedAt === 'number' && data.ordersUpdatedAt > 0) {
-            lastMasterOrdersUpdatedAtRef.current = Math.max(
-              lastMasterOrdersUpdatedAtRef.current,
-              data.ordersUpdatedAt
-            );
-          }
-          lastLocalStudentOrdersWriteMsRef.current = Date.now();
-        }
-      } catch {
-        // ignore network errors — order remains persisted in local vault
       }
 
       const changeVal =
@@ -1962,6 +2026,10 @@ export default function App() {
           : `تم إرسال طلبك للمشرف بنجاح ✅ وهيفضل محفوظ لحد ما المشرف يعمل مسح الكل (المطلوب فودافون كاش: ${totalRequired} ج.م${
               myEffectiveDeliveryFee > 0 ? ` شاملة ${myEffectiveDeliveryFee} ج.م دليفري` : ''
             })`
+      );
+    } catch {
+      setSubmitOrderError(
+        'تعذر الاتصال بالسيرفر لإرسال الطلب — طلباتك ما زالت محفوظة بالمسودة، تأكد من الشبكة واضغط إرسال مرة أخرى.'
       );
     } finally {
       setIsSubmittingToSupervisor(false);
@@ -2948,6 +3016,12 @@ export default function App() {
         handleSupervisorUnauthorized();
         return;
       }
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { lastClearedAtMs?: number };
+        if (typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0) {
+          applyClearEpoch(data.lastClearedAtMs);
+        }
+      }
     } catch {
       // ignore
     }
@@ -3217,8 +3291,15 @@ export default function App() {
               savedStudentRoom={savedStudentRoom}
               savedStudentEmail={savedStudentEmail}
               ordersCount={combinedMyStudentOrders.length}
+              draftOrdersCount={myDraftOrders.length}
               studentOrders={combinedMyStudentOrders}
               deleteSignal={deleteOrderSignal}
+              onJumpToSubmit={() => {
+                document.getElementById('submit-student-orders-btn')?.scrollIntoView({
+                  behavior: 'smooth',
+                  block: 'center',
+                });
+              }}
               onDecrementSyrianItem={handleDecrementSyrianItem}
               onAddOrder={handleAddOrder}
             />
@@ -3665,6 +3746,16 @@ export default function App() {
                         </div>
                       )}
 
+                      {submitOrderError && (
+                        <div
+                          id="student-submit-error"
+                          role="alert"
+                          className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800 text-center"
+                        >
+                          {submitOrderError}
+                        </div>
+                      )}
+
                       {studentOrderSubmittedMsg && (
                         <div
                           role="status"
@@ -3718,10 +3809,14 @@ export default function App() {
                   <form onSubmit={handleUnlockMaster} className="space-y-3" noValidate>
                     <div className="space-y-1">
                       <h2 className="text-base font-extrabold text-slate-900">
-                        دخول لوحة تحكم المشرف
+                        {isSupervisorNeedsSetup
+                          ? 'إعداد باسورد المشرف لأول مرة'
+                          : 'دخول لوحة تحكم المشرف'}
                       </h2>
                       <p className="text-xs text-slate-500">
-                        أدخل باسورد المشرف للتحقق والوصول إلى الطلبات وتقفيل الحسابات.
+                        {isSupervisorNeedsSetup
+                          ? 'قم بتعيين باسورد المشرف (6 أحرف أو أرقام على الأقل) لحماية طلبات وحسابات الطلاب.'
+                          : 'أدخل باسورد المشرف للتحقق والوصول إلى الطلبات وتقفيل الحسابات.'}
                       </p>
                     </div>
 
@@ -3730,14 +3825,18 @@ export default function App() {
                         htmlFor="master-passcode-input"
                         className="block text-xs font-semibold text-slate-700 mb-1.5"
                       >
-                        باسورد المشرف
+                        {isSupervisorNeedsSetup ? 'باسورد المشرف الجديد' : 'باسورد المشرف'}
                       </label>
                       <input
                         id="master-passcode-input"
                         type="password"
-                        autoComplete="current-password"
+                        autoComplete={isSupervisorNeedsSetup ? 'new-password' : 'current-password'}
                         dir="ltr"
-                        placeholder="اكتب باسورد المشرف..."
+                        placeholder={
+                          isSupervisorNeedsSetup
+                            ? '6 أحرف أو أرقام على الأقل...'
+                            : 'اكتب باسورد المشرف...'
+                        }
                         value={passcodeInput}
                         onChange={(e) => {
                           setPasscodeInput(toEnglishDigits(e.target.value));
@@ -3746,6 +3845,30 @@ export default function App() {
                         className="w-full h-11 px-3.5 text-center font-mono text-base bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
                       />
                     </div>
+
+                    {isSupervisorNeedsSetup && (
+                      <div>
+                        <label
+                          htmlFor="master-passcode-confirm-input"
+                          className="block text-xs font-semibold text-slate-700 mb-1.5"
+                        >
+                          تأكيد باسورد المشرف
+                        </label>
+                        <input
+                          id="master-passcode-confirm-input"
+                          type="password"
+                          autoComplete="new-password"
+                          dir="ltr"
+                          placeholder="أعد كتابة الباسورد..."
+                          value={supervisorConfirmPasscode}
+                          onChange={(e) => {
+                            setSupervisorConfirmPasscode(toEnglishDigits(e.target.value));
+                            setPasscodeError(null);
+                          }}
+                          className="w-full h-11 px-3.5 text-center font-mono text-base bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+                        />
+                      </div>
+                    )}
 
                     {passcodeError && (
                       <div
@@ -3762,12 +3885,17 @@ export default function App() {
                         disabled={isSupervisorAuthLoading}
                         className="flex-1 min-h-[44px] px-4 py-2.5 text-sm font-bold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-xl transition-colors whitespace-nowrap cursor-pointer"
                       >
-                        {isSupervisorAuthLoading ? 'جاري التحقق...' : 'دخول نسخة المشرف'}
+                        {isSupervisorAuthLoading
+                          ? 'جاري التحقق...'
+                          : isSupervisorNeedsSetup
+                            ? 'حفظ الباسورد ودخول المشرف'
+                            : 'دخول نسخة المشرف'}
                       </button>
                       <button
                         type="button"
                         onClick={() => {
                           setPasscodeInput('');
+                          setSupervisorConfirmPasscode('');
                           setPasscodeError(null);
                           setEdition('student');
                           setShowEntryScreen(true);

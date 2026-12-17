@@ -715,8 +715,12 @@ export function canUserModifyOrder(
   if (actor.name && order.roommateName && actor.name.trim() !== order.roommateName.trim()) {
     return false;
   }
-  if (actor.room && order.roomNumber && actor.room.trim() !== order.roomNumber.trim()) {
-    return false;
+  if (actor.room && order.roomNumber) {
+    const actorRoomNorm = normalizeDormRoomInput(actor.room) || actor.room.trim();
+    const orderRoomNorm = normalizeDormRoomInput(order.roomNumber) || order.roomNumber.trim();
+    if (actorRoomNorm !== orderRoomNorm) {
+      return false;
+    }
   }
 
   return true;
@@ -1176,7 +1180,7 @@ export function prepareOrdersForSupervisorSubmission(params: {
     } else {
       working.unshift({
         ...draft,
-        createdAt: draft.createdAt || nowIso,
+        createdAt: nowIso,
         updatedAt: nowIso,
       });
     }

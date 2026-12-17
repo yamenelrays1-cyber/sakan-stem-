@@ -70,6 +70,7 @@ export function isSupervisorRequest(
   const check = verifySupervisorSessionToken(token, {
     runtimeDir: options?.runtimeDir || DEFAULT_RUNTIME_DATA_DIR,
     envSecret: options?.envSecret,
+    envPasscode: options?.envPasscode,
   });
   return check.valid;
 }
@@ -298,21 +299,38 @@ export function handleCreateOrderRequest(params: {
   );
   const existing = state.orders.find((o) => o.id === orderId);
 
-  if (existing && !isSupervisor && existing.deviceId !== deviceId) {
+  if (
+    existing &&
+    !isSupervisor &&
+    !canUserModifyOrder(existing, {
+      deviceId,
+      name: s.roommateName,
+      room: s.roomNumber,
+      isSupervisorUnlocked: false,
+    })
+  ) {
     return {
       status: 403,
       body: { error: 'غير مسموح بتعديل طلب طالب آخر' },
     };
   }
 
-  const createdAtIso =
-    typeof body.createdAt === 'string' && Number.isFinite(Date.parse(body.createdAt))
-      ? body.createdAt
-      : existing?.createdAt || new Date().toISOString();
+  const serverNowMs = Date.now();
+  const minValidNewCreatedMs = Math.max(
+    serverNowMs,
+    state.lastClearedAtMs > 0 ? state.lastClearedAtMs + 1 : 0
+  );
+  const parsedBodyCreatedMs =
+    typeof body.createdAt === 'string' ? Date.parse(body.createdAt) : NaN;
+  const createdAtIso = existing
+    ? existing.createdAt
+    : Number.isFinite(parsedBodyCreatedMs) && parsedBodyCreatedMs > state.lastClearedAtMs
+      ? new Date(parsedBodyCreatedMs).toISOString()
+      : new Date(minValidNewCreatedMs).toISOString();
 
   const newOrder: RoommateOrderItem = {
     id: orderId,
-    deviceId,
+    deviceId: existing ? existing.deviceId || deviceId : deviceId,
     sessionId: 'sakan_shared_session',
     sessionOwnerId: existing?.sessionOwnerId || 'sakan_default_owner',
     authorUid: existing?.authorUid || 'sakan_default_owner',
@@ -632,14 +650,43 @@ export function handleOrderActionRequest(params: {
 
     const existingById = new Map(state.orders.map((o) => [o.id, o]));
     const upsertedMap = new Map<string, RoommateOrderItem>();
-    const nowIso = new Date().toISOString();
+    const serverNowMs = Date.now();
+    const minValidNewCreatedMs = Math.max(
+      serverNowMs,
+      state.lastClearedAtMs > 0 ? state.lastClearedAtMs + 1 : 0
+    );
+    const nowIso = new Date(minValidNewCreatedMs).toISOString();
 
     for (let idx = 0; idx < rawOrders.length; idx++) {
       const rawItem = (rawOrders[idx] || {}) as Record<string, unknown>;
+      const orderId = sanitizeTextInput(
+        String(rawItem.id || `ord_${serverNowMs}_${idx}_${Math.random().toString(36).slice(2, 6)}`),
+        100
+      );
+      const existing = existingById.get(orderId);
+      const rawRoommateName = String(rawItem.roommateName || '');
+      const rawRoomNumber = String(rawItem.roomNumber || '');
+
+      if (
+        existing &&
+        !isSupervisor &&
+        !canUserModifyOrder(existing, {
+          deviceId,
+          name: rawRoommateName,
+          room: rawRoomNumber,
+          isSupervisorUnlocked: false,
+        })
+      ) {
+        return { status: 403, body: { error: 'غير مسموح بتعديل طلب طالب آخر' } };
+      }
+
+      // Enforce Syrian menu strictly on NEW student items, while allowing existing/edited items to remain valid in batch updates
+      const enforceSyrianForItem = isSupervisor ? false : existing ? false : state.isSyrianMenuEnabled;
+
       const validation = validateOrderItemInput(
         {
-          roommateName: String(rawItem.roommateName || ''),
-          roomNumber: String(rawItem.roomNumber || ''),
+          roommateName: rawRoommateName,
+          roomNumber: rawRoomNumber,
           itemName: String(rawItem.itemName || ''),
           category:
             rawItem.category === 'meals' ||
@@ -655,7 +702,7 @@ export function handleOrderActionRequest(params: {
           cashPaidAmount: Number(rawItem.cashPaidAmount) || 0,
           notes: String(rawItem.notes || ''),
         },
-        { isSyrianMenuEnabled: isSupervisor ? false : state.isSyrianMenuEnabled }
+        { isSyrianMenuEnabled: enforceSyrianForItem }
       );
 
       if (!validation.valid || !validation.sanitized) {
@@ -666,25 +713,29 @@ export function handleOrderActionRequest(params: {
       }
 
       const s = validation.sanitized;
-      const orderId = sanitizeTextInput(
-        String(rawItem.id || `ord_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`),
-        100
-      );
-      const existing = existingById.get(orderId);
-      if (existing && !isSupervisor && existing.deviceId !== deviceId) {
-        return { status: 403, body: { error: 'غير مسموح بتعديل طلب طالب آخر' } };
-      }
 
-      const createdAtIso =
-        typeof rawItem.createdAt === 'string' && Number.isFinite(Date.parse(rawItem.createdAt))
-          ? rawItem.createdAt
-          : existing?.createdAt || nowIso;
+      const rawCreatedMs =
+        typeof rawItem.createdAt === 'string' ? Date.parse(rawItem.createdAt) : NaN;
+      const existingCreatedMs = existing ? Date.parse(existing.createdAt || '') : NaN;
+      const createdAtIso = existing
+        ? Number.isFinite(existingCreatedMs) && existingCreatedMs > state.lastClearedAtMs
+          ? existing.createdAt
+          : nowIso
+        : Number.isFinite(rawCreatedMs) && rawCreatedMs > state.lastClearedAtMs
+          ? new Date(rawCreatedMs).toISOString()
+          : nowIso;
 
-      const resolvedCashPaid = batchPaymentMethod
-        ? batchPaymentMethod === 'cash' && idx === 0 && hasTotalCash
-          ? totalCashPaidAmount
-          : 0
-        : s.cashPaidAmount;
+      const resolvedCashPaid = existing?.isPaid
+        ? existing.cashPaidAmount
+        : batchPaymentMethod
+          ? batchPaymentMethod === 'cash' && idx === 0 && hasTotalCash
+            ? totalCashPaidAmount
+            : 0
+          : s.cashPaidAmount;
+
+      const resolvedPaymentMethod = existing?.isPaid
+        ? existing.paymentMethod
+        : batchPaymentMethod || s.paymentMethod;
 
       const itemOrder: RoommateOrderItem = {
         id: orderId,
@@ -698,9 +749,9 @@ export function handleOrderActionRequest(params: {
         itemName: s.itemName,
         normalizedItemKey: s.normalizedItemKey,
         category: s.category,
-        quantity: s.quantity,
-        unitPrice: s.unitPrice,
-        paymentMethod: batchPaymentMethod || s.paymentMethod,
+        quantity: existing?.isPaid ? existing.quantity : s.quantity,
+        unitPrice: existing ? existing.unitPrice : s.unitPrice,
+        paymentMethod: resolvedPaymentMethod,
         cashPaidAmount: resolvedCashPaid,
         isPaid:
           isSupervisor && typeof rawItem.isPaid === 'boolean'
@@ -1336,9 +1387,15 @@ export function handleOrderActionRequest(params: {
     }
 
     case 'clear': {
+      const serverNow = Date.now();
+      const rawClientCleared = Number(body.clearedAtMs);
+      const boundedClientCleared =
+        Number.isFinite(rawClientCleared) && rawClientCleared > 0
+          ? Math.min(rawClientCleared, serverNow + 2000)
+          : 0;
       const nextClearedAtMs = Math.max(
-        Date.now(),
-        Number(body.clearedAtMs) || 0,
+        serverNow,
+        boundedClientCleared,
         state.ordersUpdatedAt + 1,
         state.lastClearedAtMs + 1
       );

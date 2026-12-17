@@ -147,10 +147,21 @@ export function verifyPasscodeAgainstRecord(
 export function getOrCreateSessionSecret(options?: {
   runtimeDir?: string;
   envSecret?: string;
+  envPasscode?: string;
 }): string {
   const envVal = (options?.envSecret ?? process.env.SESSION_SECRET ?? '').trim();
   if (envVal.length >= 16) {
     return envVal;
+  }
+
+  const envPass = normalizePasscodeInput(
+    options?.envPasscode ?? process.env.SUPERVISOR_PASSCODE ?? ''
+  );
+  if (envPass.length > 0) {
+    return crypto
+      .createHmac('sha256', 'sakan-orders-session-key-v1')
+      .update(envPass, 'utf8')
+      .digest('hex');
   }
 
   const runtimeDir = options?.runtimeDir || DEFAULT_RUNTIME_DATA_DIR;
@@ -216,6 +227,7 @@ export function getSupervisorConfigStatus(options?: {
 export function signSupervisorSessionToken(options?: {
   runtimeDir?: string;
   envSecret?: string;
+  envPasscode?: string;
   nowMs?: number;
   ttlMs?: number;
 }): { token: string; expiresAt: number } {
@@ -232,6 +244,7 @@ export function signSupervisorSessionToken(options?: {
   const secret = getOrCreateSessionSecret({
     runtimeDir: options?.runtimeDir,
     envSecret: options?.envSecret,
+    envPasscode: options?.envPasscode,
   });
   const sigB64 = crypto
     .createHmac('sha256', secret)
@@ -248,6 +261,7 @@ export function verifySupervisorSessionToken(
   options?: {
     runtimeDir?: string;
     envSecret?: string;
+    envPasscode?: string;
     nowMs?: number;
   }
 ): { valid: boolean; payload?: SupervisorTokenPayload } {
@@ -265,6 +279,7 @@ export function verifySupervisorSessionToken(
     const secret = getOrCreateSessionSecret({
       runtimeDir: options?.runtimeDir,
       envSecret: options?.envSecret,
+      envPasscode: options?.envPasscode,
     });
     const expectedSig = crypto
       .createHmac('sha256', secret)
@@ -361,6 +376,7 @@ export function setupInitialSupervisorPasscode(
   const session = signSupervisorSessionToken({
     runtimeDir,
     envSecret: options?.envSecret,
+    envPasscode: options?.envPasscode,
   });
   return {
     ok: true,
@@ -471,6 +487,7 @@ export function verifySupervisorPasscodeLogin(
   const session = signSupervisorSessionToken({
     runtimeDir,
     envSecret: options?.envSecret,
+    envPasscode: options?.envPasscode,
     nowMs: now,
   });
 

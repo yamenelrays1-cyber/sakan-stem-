@@ -1901,5 +1901,200 @@ test('ordersHandler supports atomic batch submission, supervisor-edit, delete-ba
   assert.equal((afterDel.body.orders as RoommateOrderItem[]).length, 0);
 });
 
+test('batch allows mixed existing non-Syrian + new Syrian items, anchors timestamps past skewed clear epochs, and derives deterministic session keys', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const {
+    verifySupervisorPasscodeLogin,
+    verifySupervisorSessionToken,
+  } = await import('../server/supervisorAuth.ts');
+  const {
+    handleGetOrdersRequest,
+    handleOrderActionRequest,
+  } = await import('../server/ordersHandler.ts');
+
+  const runtimeDirA = fs.mkdtempSync(path.join(os.tmpdir(), 'sakan-regression-a-'));
+  const runtimeDirB = fs.mkdtempSync(path.join(os.tmpdir(), 'sakan-regression-b-'));
+  t.after(() => {
+    fs.rmSync(runtimeDirA, { recursive: true, force: true });
+    fs.rmSync(runtimeDirB, { recursive: true, force: true });
+  });
+
+  // 1. Without SESSION_SECRET, two containers sharing SUPERVISOR_PASSCODE verify each other's tokens
+  const sharedPass = 'DormMaster#2026';
+  const loginOnA = verifySupervisorPasscodeLogin(sharedPass, '10.0.0.10', {
+    runtimeDir: runtimeDirA,
+    envPasscode: sharedPass,
+    envSecret: '',
+  });
+  assert.equal(loginOnA.ok, true);
+  assert.ok(loginOnA.token);
+
+  const verifiedOnB = verifySupervisorSessionToken(loginOnA.token, {
+    runtimeDir: runtimeDirB,
+    envPasscode: sharedPass,
+    envSecret: '',
+  });
+  assert.equal(verifiedOnB.valid, true);
+
+  const authHeaders = { authorization: `Bearer ${loginOnA.token}` };
+  const opts = { runtimeDir: runtimeDirA, envPasscode: sharedPass, envSecret: '' };
+
+  // 2. prepareOrdersForSupervisorSubmission refreshes stale pre-clear draft createdAt to submission nowIso
+  const staleIso = '2020-01-01T00:00:00.000Z';
+  const freshSubmitIso = '2026-12-17T12:00:00.000Z';
+  const prep = prepareOrdersForSupervisorSubmission({
+    sentOrders: [],
+    draftOrders: [
+      createMockOrder({
+        id: 'ord_stale_draft',
+        itemName: 'شيبسي',
+        createdAt: staleIso,
+        updatedAt: staleIso,
+      }),
+    ],
+    paymentMethod: 'cash',
+    totalPreparedCash: 20,
+    activeDeliveryFee: 5,
+    nowIso: freshSubmitIso,
+  });
+  assert.equal(prep.mergedAllSentOrders[0].createdAt, freshSubmitIso);
+
+  // 3. Student submits normal item BEFORE Syrian menu is enabled
+  const firstBatch = handleOrderActionRequest({
+    action: 'batch',
+    body: {
+      deviceId: 'dev_mix_1',
+      paymentMethod: 'cash',
+      totalCashPaidAmount: 15,
+      orders: [
+        {
+          id: 'ord_legacy_1',
+          deviceId: 'dev_mix_1',
+          roommateName: 'يوسف سامي',
+          roomNumber: '404',
+          itemName: 'شيبسي عائلي',
+          quantity: 1,
+          unitPrice: 15,
+        },
+      ],
+    },
+    options: opts,
+  });
+  assert.equal(firstBatch.status, 200);
+
+  // Supervisor toggles Syrian menu ON
+  const syrToggle = handleOrderActionRequest({
+    action: 'syrian-menu',
+    body: { enabled: true },
+    headers: authHeaders,
+    options: opts,
+  });
+  assert.equal(syrToggle.status, 200);
+
+  // Student submits combined batch (existing legacy item + new Syrian sandwich) -> MUST succeed (200)
+  const mixedBatch = handleOrderActionRequest({
+    action: 'batch',
+    body: {
+      deviceId: 'dev_mix_1',
+      paymentMethod: 'cash',
+      totalCashPaidAmount: 50,
+      orders: [
+        {
+          id: 'ord_legacy_1',
+          deviceId: 'dev_mix_1',
+          roommateName: 'يوسف سامي',
+          roomNumber: '404',
+          itemName: 'شيبسي عائلي',
+          quantity: 1,
+          unitPrice: 15,
+        },
+        {
+          id: 'ord_new_syrian_1',
+          deviceId: 'dev_mix_1',
+          roommateName: 'يوسف سامي',
+          roomNumber: '404',
+          itemName: 'بطاطس كبير (حار)',
+          quantity: 1,
+          unitPrice: 35,
+        },
+      ],
+    },
+    options: opts,
+  });
+  assert.equal(mixedBatch.status, 200);
+
+  // New invalid non-Syrian item while Syrian menu is ON MUST still fail (400)
+  const invalidNewBatch = handleOrderActionRequest({
+    action: 'batch',
+    body: {
+      deviceId: 'dev_mix_1',
+      paymentMethod: 'cash',
+      totalCashPaidAmount: 20,
+      orders: [
+        {
+          id: 'ord_bad_non_syr',
+          deviceId: 'dev_mix_1',
+          roommateName: 'يوسف سامي',
+          roomNumber: '404',
+          itemName: 'مولتو شوكولاتة',
+          quantity: 1,
+          unitPrice: 10,
+        },
+      ],
+    },
+    options: opts,
+  });
+  assert.equal(invalidNewBatch.status, 400);
+
+  // 4. Skewed future client clearedAtMs (+1 hour ahead) is clamped to server time so next order survives
+  const skewedClear = handleOrderActionRequest({
+    action: 'clear',
+    body: { clearedAtMs: Date.now() + 3_600_000 },
+    headers: authHeaders,
+    options: opts,
+  });
+  assert.equal(skewedClear.status, 200);
+  const clampedEpoch = Number(skewedClear.body.lastClearedAtMs);
+  assert.equal(clampedEpoch < Date.now() + 10_000, true);
+
+  // Student submits a draft whose client createdAt is older than clear epoch -> server anchors it > lastClearedAtMs
+  const postClearBatch = handleOrderActionRequest({
+    action: 'batch',
+    body: {
+      deviceId: 'dev_after_clear',
+      paymentMethod: 'cash',
+      totalCashPaidAmount: 35,
+      orders: [
+        {
+          id: 'ord_survives_clear',
+          deviceId: 'dev_after_clear',
+          roommateName: 'كريم طارق',
+          roomNumber: '405',
+          itemName: 'بطاطس كبير (عادي)',
+          quantity: 1,
+          unitPrice: 35,
+          createdAt: staleIso,
+        },
+      ],
+    },
+    options: opts,
+  });
+  assert.equal(postClearBatch.status, 200);
+
+  const masterCheck = handleGetOrdersRequest({
+    query: { mode: 'master' },
+    headers: authHeaders,
+    options: opts,
+  });
+  assert.equal(masterCheck.status, 200);
+  const masterOrders = masterCheck.body.orders as RoommateOrderItem[];
+  const surviving = masterOrders.find((o) => o.id === 'ord_survives_clear');
+  assert.ok(surviving);
+  assert.equal(filterOrdersAfterClearEpoch(masterOrders, clampedEpoch).length, 1);
+});
+
+
 
 
