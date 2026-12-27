@@ -54,9 +54,13 @@ import {
   type OrderBroadcastEventType,
 } from './src/server/ordersHandler.ts';
 import {
+  pullOtpAttemptsFromKv,
+  pullOtpStoreFromKv,
   pullSharedSnapshotToDisk,
   pullStudentAccountsFromKv,
   pushDiskSnapshotToSharedKv,
+  pushOtpAttemptsToKv,
+  pushOtpStoreToKv,
   pushStudentAccountsToKv,
 } from './src/server/sharedKvStore.ts';
 
@@ -295,8 +299,8 @@ async function startServer() {
   });
 
   // POST /api/auth/verify-otp (constant-time hash check + signed student session token)
-  app.post('/api/auth/verify-otp', (req, res) => {
-    const result = handleVerifyOtpRequest({
+  app.post('/api/auth/verify-otp', async (req, res) => {
+    const result = await handleVerifyOtpRequest({
       body: (req.body || {}) as Record<string, unknown>,
       runtimeDir: DEFAULT_RUNTIME_DATA_DIR,
     });
@@ -319,19 +323,22 @@ async function startServer() {
 
   // POST /api/auth/password-login (verifies password strictly against server-stored scrypt hash)
   app.post('/api/auth/password-login', async (req, res) => {
-    await pullStudentAccountsFromKv();
+    await Promise.all([pullStudentAccountsFromKv(), pullOtpAttemptsFromKv()]);
     const result = handlePasswordLoginRequest({
       body: (req.body || {}) as Record<string, unknown>,
       runtimeDir: DEFAULT_RUNTIME_DATA_DIR,
     });
+    await pushOtpAttemptsToKv();
     res.status(result.status).json(result.body);
   });
 
   // POST /api/auth/verify-master-otp
-  app.post('/api/auth/verify-master-otp', (req, res) => {
+  app.post('/api/auth/verify-master-otp', async (req, res) => {
     const rawCode = normalizeSixDigitOtp(String(req.body?.code || ''));
     const rawEmail = sanitizeTextInput(String(req.body?.email || ''), 120).toLowerCase();
     const clientIp = extractClientIp(req.headers, req.ip);
+
+    await Promise.all([pullOtpStoreFromKv(), pullOtpAttemptsFromKv()]);
 
     const ipKey = `master_otp_ip:${clientIp}`;
     const now = Date.now();
@@ -367,6 +374,7 @@ async function startServer() {
         lockoutUntilMs: nextRate.nextLockedUntilMs,
       };
       saveOtpAttemptMap(attemptMap);
+      await pushOtpAttemptsToKv();
       res.status(nextRate.isLocked ? 429 : 400).json({
         ok: false,
         verified: false,
@@ -385,6 +393,7 @@ async function startServer() {
       saveOtpStoreMap(otpStore);
     }
     saveOtpAttemptMap(attemptMap);
+    await Promise.all([pushOtpStoreToKv(), pushOtpAttemptsToKv()]);
     const requestedDeviceId = sanitizeTextInput(String(req.body?.deviceId || ''), 160).trim();
     const requestedName = sanitizeTextInput(String(req.body?.name || ''), 60).trim();
     const requestedRoom = sanitizeTextInput(String(req.body?.room || ''), 30).trim();

@@ -38,7 +38,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
   }
 
   try {
-    const result = handleVerifyOtpRequest({ body: parseBody(req.body) });
+    const result = await handleVerifyOtpRequest({ body: parseBody(req.body) });
     res.status(result.status).json(result.body);
   } catch {
     res.status(400).json({ ok: false, error: 'طلب غير صالح' });

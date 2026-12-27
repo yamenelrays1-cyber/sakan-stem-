@@ -15,6 +15,12 @@ import {
   saveOtpStoreMap,
 } from './ordersStore.ts';
 import { DEFAULT_RUNTIME_DATA_DIR, signStudentSessionToken } from './supervisorAuth.ts';
+import {
+  pullOtpAttemptsFromKv,
+  pullOtpStoreFromKv,
+  pushOtpAttemptsToKv,
+  pushOtpStoreToKv,
+} from './sharedKvStore.ts';
 
 const DEFAULT_EMAILJS_SERVICE_ID = 'service_740ewfp';
 const DEFAULT_EMAILJS_TEMPLATE_ID = 'template_dzloey5';
@@ -68,6 +74,7 @@ export async function handleSendOtpRequest(params: {
   const rawRoom = toEnglishDigits(String(rawBody.room || '')).trim();
   const room = normalizeDormRoomInput(rawRoom) || sanitizeTextInput(rawRoom, 30);
 
+  await pullOtpStoreFromKv(runtimeDir);
   const otpStore = loadOtpStoreMap(runtimeDir);
   const existing = otpStore[email];
   const now = Date.now();
@@ -171,6 +178,7 @@ export async function handleSendOtpRequest(params: {
     lastSentAt: now,
   };
   saveOtpStoreMap(otpStore, runtimeDir);
+  await pushOtpStoreToKv(runtimeDir);
 
   return {
     status: 200,
@@ -186,12 +194,12 @@ export async function handleSendOtpRequest(params: {
   };
 }
 
-export function handleVerifyOtpRequest(params: {
+export async function handleVerifyOtpRequest(params: {
   body: Record<string, unknown>;
   runtimeDir?: string;
   envSecret?: string;
   envPasscode?: string;
-}): OtpHandlerResult {
+}): Promise<OtpHandlerResult> {
   const runtimeDir = params.runtimeDir || DEFAULT_RUNTIME_DATA_DIR;
   const body = params.body || {};
   const email = sanitizeTextInput(String(body.email || ''), 120).toLowerCase();
@@ -204,6 +212,8 @@ export function handleVerifyOtpRequest(params: {
       body: { ok: false, error: 'بيانات التحقق غير مكتملة — يرجى إدخال كود من 6 أرقام.' },
     };
   }
+
+  await Promise.all([pullOtpStoreFromKv(runtimeDir), pullOtpAttemptsFromKv(runtimeDir)]);
 
   const now = Date.now();
   const attemptMap = loadOtpAttemptMap(runtimeDir);
@@ -231,6 +241,7 @@ export function handleVerifyOtpRequest(params: {
   if (now > record.expiresAt) {
     delete otpStore[email];
     saveOtpStoreMap(otpStore, runtimeDir);
+    await pushOtpStoreToKv(runtimeDir);
     return {
       status: 400,
       body: { ok: false, error: 'انتهت صلاحية كود التحقق (15 دقيقة) — اضغط إعادة إرسال الكود' },
@@ -256,6 +267,7 @@ export function handleVerifyOtpRequest(params: {
       lockoutUntilMs: nextRate.nextLockedUntilMs,
     };
     saveOtpAttemptMap(attemptMap, runtimeDir);
+    await pushOtpAttemptsToKv(runtimeDir);
     return {
       status: nextRate.isLocked ? 429 : 400,
       body: {
@@ -269,6 +281,7 @@ export function handleVerifyOtpRequest(params: {
   delete attemptMap[email];
   saveOtpStoreMap(otpStore, runtimeDir);
   saveOtpAttemptMap(attemptMap, runtimeDir);
+  await Promise.all([pushOtpStoreToKv(runtimeDir), pushOtpAttemptsToKv(runtimeDir)]);
 
   const stableDeviceId =
     requestedDeviceId ||

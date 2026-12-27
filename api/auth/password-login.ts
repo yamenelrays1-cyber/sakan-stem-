@@ -1,6 +1,10 @@
 import { applySecurityHeaders } from '../../src/server/securityHeaders.ts';
 import { handlePasswordLoginRequest } from '../../src/server/studentSessionService.ts';
-import { pullStudentAccountsFromKv } from '../../src/server/sharedKvStore.ts';
+import {
+  pullOtpAttemptsFromKv,
+  pullStudentAccountsFromKv,
+  pushOtpAttemptsToKv,
+} from '../../src/server/sharedKvStore.ts';
 
 interface ServerlessRequest {
   method?: string;
@@ -40,10 +44,11 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
   }
 
   try {
-    await pullStudentAccountsFromKv();
+    await Promise.all([pullStudentAccountsFromKv(), pullOtpAttemptsFromKv()]);
     const result = handlePasswordLoginRequest({
       body: parseBody(req.body),
     });
+    await pushOtpAttemptsToKv();
     res.status(result.status).json(result.body);
   } catch {
     res.status(400).json({ ok: false, error: 'بيانات تسجيل الدخول غير صالحة.' });

@@ -2,6 +2,18 @@ import crypto from 'node:crypto';
 import { applySecurityHeaders } from '../../src/server/securityHeaders.ts';
 import { sanitizeTextInput } from '../../src/utils/emailOtpService.ts';
 import { signStudentSessionToken } from '../../src/server/supervisorAuth.ts';
+import {
+  loadOtpAttemptMap,
+  loadOtpStoreMap,
+  saveOtpAttemptMap,
+  saveOtpStoreMap,
+} from '../../src/server/ordersStore.ts';
+import {
+  pullOtpAttemptsFromKv,
+  pullOtpStoreFromKv,
+  pushOtpAttemptsToKv,
+  pushOtpStoreToKv,
+} from '../../src/server/sharedKvStore.ts';
 
 interface ServerlessRequest {
   method?: string;
@@ -15,8 +27,6 @@ interface ServerlessResponse {
   setHeader: (name: string, value: string) => void;
   end: () => void;
 }
-
-const attemptMap = new Map<string, { failedAttempts: number; lockoutUntilMs: number }>();
 
 function normalizeSixDigits(raw: unknown): string {
   return String(raw ?? '')
@@ -67,8 +77,12 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
         ?.split(',')[0]
         ?.trim() || 'unknown';
 
+    await Promise.all([pullOtpStoreFromKv(), pullOtpAttemptsFromKv()]);
+
     const now = Date.now();
-    const state = attemptMap.get(clientIp) || { failedAttempts: 0, lockoutUntilMs: 0 };
+    const ipKey = `master_otp_ip:${clientIp}`;
+    const attemptMap = loadOtpAttemptMap();
+    const state = attemptMap[ipKey] || { failedAttempts: 0, lockoutUntilMs: 0 };
     if (state.lockoutUntilMs > now) {
       const rem = Math.max(1, Math.ceil((state.lockoutUntilMs - now) / 1000));
       res.status(429).json({
@@ -91,7 +105,9 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       const nextFailed =
         (state.lockoutUntilMs > 0 && state.lockoutUntilMs <= now ? 0 : state.failedAttempts) + 1;
       const lockedUntilMs = nextFailed >= 10 ? now + 60_000 : 0;
-      attemptMap.set(clientIp, { failedAttempts: nextFailed, lockoutUntilMs: lockedUntilMs });
+      attemptMap[ipKey] = { failedAttempts: nextFailed, lockoutUntilMs: lockedUntilMs };
+      saveOtpAttemptMap(attemptMap);
+      await pushOtpAttemptsToKv();
       res.status(lockedUntilMs > 0 ? 429 : 400).json({
         ok: false,
         verified: false,
@@ -100,8 +116,16 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       return;
     }
 
-    attemptMap.delete(clientIp);
+    delete attemptMap[ipKey];
     const rawEmail = sanitizeTextInput(String(rawBody.email || ''), 120).toLowerCase();
+    const otpStore = loadOtpStoreMap();
+    if (rawEmail) {
+      delete otpStore[rawEmail];
+      delete attemptMap[rawEmail];
+      saveOtpStoreMap(otpStore);
+    }
+    saveOtpAttemptMap(attemptMap);
+    await Promise.all([pushOtpStoreToKv(), pushOtpAttemptsToKv()]);
     const rawDeviceId = sanitizeTextInput(String(rawBody.deviceId || ''), 160).trim();
     const rawName = sanitizeTextInput(String(rawBody.name || ''), 60).trim();
     const rawRoom = sanitizeTextInput(String(rawBody.room || ''), 30).trim();

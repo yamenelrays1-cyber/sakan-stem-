@@ -2353,7 +2353,7 @@ test('security hardening: unauthenticated writes return 401, student cannot spoo
   assert.equal(otpRecord.codeHash?.length, 64);
 
   // Attacker-supplied code fails verification
-  const wrongVerify = handleVerifyOtpRequest({
+  const wrongVerify = await handleVerifyOtpRequest({
     body: { email: 'student.sec@example.com', code: '111111', deviceId: 'dev_student_a' },
     runtimeDir,
     envSecret,
@@ -2362,7 +2362,7 @@ test('security hardening: unauthenticated writes return 401, student cannot spoo
   assert.equal(wrongVerify.status, 400);
 
   // Real generated code succeeds and issues signed Student Bearer token
-  const okVerify = handleVerifyOtpRequest({
+  const okVerify = await handleVerifyOtpRequest({
     body: { email: 'student.sec@example.com', code: generatedCode, deviceId: 'dev_student_a' },
     runtimeDir,
     envSecret,

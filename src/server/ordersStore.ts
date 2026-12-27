@@ -381,7 +381,19 @@ export function saveOtpStoreMap(
   map: Record<string, StoredOtpChallenge>,
   runtimeDir?: string
 ): void {
-  writeJson(getPaths(runtimeDir).otpStore, map);
+  const filePath = getPaths(runtimeDir).otpStore;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      fs.writeFileSync(filePath, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // ignore disk errors
+    }
+  }
 }
 
 export function loadOtpAttemptMap(
@@ -397,7 +409,19 @@ export function saveOtpAttemptMap(
   map: Record<string, { failedAttempts: number; lockoutUntilMs: number }>,
   runtimeDir?: string
 ): void {
-  writeJson(getPaths(runtimeDir).otpAttempts, map);
+  const filePath = getPaths(runtimeDir).otpAttempts;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      fs.writeFileSync(filePath, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // ignore disk errors
+    }
+  }
 }
 
 export function loadStudentAccountsMap(
