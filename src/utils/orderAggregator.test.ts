@@ -9,6 +9,8 @@ import {
   mergeDraftItemIntoCart,
   prepareOrdersForSupervisorSubmission,
   filterOrdersAfterClearEpoch,
+  clampClearEpochMs,
+  resolveEffectiveClearEpoch,
 } from './orderAggregator.ts';
 import { DORM_ROOMS, type RoommateOrderItem } from '../types/orders.ts';
 
@@ -1194,7 +1196,9 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
-  const { setupInitialSupervisorPasscode } = await import('../server/supervisorAuth.ts');
+  const { setupInitialSupervisorPasscode, signStudentSessionToken } = await import(
+    '../server/supervisorAuth.ts'
+  );
   const {
     handleGetOrdersRequest,
     handleCreateOrderRequest,
@@ -1218,6 +1222,33 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
   const supervisorAuthHeaders = { authorization: `Bearer ${setup.token}` };
   const opts = { runtimeDir, envPasscode: '', envSecret };
 
+  const studentAHeaders = {
+    authorization: `Bearer ${
+      signStudentSessionToken({
+        email: 'ahmed@student.test',
+        name: 'أحمد سامي',
+        room: '404',
+        deviceId: 'dev_student_a',
+        runtimeDir,
+        envPasscode: '',
+        envSecret,
+      }).token
+    }`,
+  };
+  const studentBHeaders = {
+    authorization: `Bearer ${
+      signStudentSessionToken({
+        email: 'karim@student.test',
+        name: 'كريم حسن',
+        room: '408',
+        deviceId: 'dev_student_b',
+        runtimeDir,
+        envPasscode: '',
+        envSecret,
+      }).token
+    }`,
+  };
+
   // Two distinct students submit orders
   const createA = handleCreateOrderRequest({
     body: {
@@ -1231,6 +1262,7 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
       paymentMethod: 'cash',
       cashPaidAmount: 30,
     },
+    headers: studentAHeaders,
     options: opts,
   });
   assert.equal(createA.status, 201);
@@ -1247,6 +1279,7 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
       paymentMethod: 'cash',
       cashPaidAmount: 15,
     },
+    headers: studentBHeaders,
     options: opts,
   });
   assert.equal(createB.status, 201);
@@ -1254,6 +1287,7 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
   // Student GET strictly isolates own device and omits allSessionItems
   const studentGet = handleGetOrdersRequest({
     query: { mode: 'student', deviceId: 'dev_student_a' },
+    headers: studentAHeaders,
     options: opts,
   });
   assert.equal(studentGet.status, 200);
@@ -1283,6 +1317,7 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
   const intruderPatch = handlePatchOrderRequest({
     id: 'ord_a1',
     body: { deviceId: 'dev_student_b', roommateName: 'كريم حسن', roomNumber: 'غرفة 408', quantity: 5 },
+    headers: studentBHeaders,
     options: opts,
   });
   assert.equal(intruderPatch.status, 403);
@@ -1290,6 +1325,7 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
   const intruderDelete = handleDeleteOrderRequest({
     id: 'ord_a1',
     query: { deviceId: 'dev_student_b', roommateName: 'كريم حسن', roomNumber: 'غرفة 408' },
+    headers: studentBHeaders,
     options: opts,
   });
   assert.equal(intruderDelete.status, 403);
@@ -1315,6 +1351,7 @@ test('ordersHandler enforces supervisor Bearer auth for master views/actions and
   const lockedStudentPatch = handlePatchOrderRequest({
     id: 'ord_a1',
     body: { deviceId: 'dev_student_a', roommateName: 'أحمد سامي', roomNumber: 'غرفة 404', quantity: 3 },
+    headers: studentAHeaders,
     options: opts,
   });
   assert.equal(lockedStudentPatch.status, 403);
@@ -1419,7 +1456,9 @@ test('ordersHandler persists syrian-menu state across cold reads and tracks hasP
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
-  const { setupInitialSupervisorPasscode } = await import('../server/supervisorAuth.ts');
+  const { setupInitialSupervisorPasscode, signStudentSessionToken } = await import(
+    '../server/supervisorAuth.ts'
+  );
   const {
     handleGetOrdersRequest,
     handleCreateOrderRequest,
@@ -1440,6 +1479,20 @@ test('ordersHandler persists syrian-menu state across cold reads and tracks hasP
   assert.equal(setup.ok, true);
   const supervisorAuthHeaders = { authorization: `Bearer ${setup.token}` };
   const opts = { runtimeDir, envPasscode: '', envSecret };
+
+  const enteringStudentHeaders = {
+    authorization: `Bearer ${
+      signStudentSessionToken({
+        email: 'yassin@student.test',
+        name: 'ياسين أحمد',
+        room: '404',
+        deviceId: 'dev_entering_student',
+        runtimeDir,
+        envPasscode: '',
+        envSecret,
+      }).token
+    }`,
+  };
 
   // Untouched runtime reports hasPersistedOrdersMutation=false
   const freshGet = handleGetOrdersRequest({
@@ -1473,6 +1526,7 @@ test('ordersHandler persists syrian-menu state across cold reads and tracks hasP
 
   const studentGet = handleGetOrdersRequest({
     query: { mode: 'student', deviceId: 'dev_entering_student' },
+    headers: enteringStudentHeaders,
     options: opts,
   });
   assert.equal(studentGet.status, 200);
@@ -1491,6 +1545,7 @@ test('ordersHandler persists syrian-menu state across cold reads and tracks hasP
       paymentMethod: 'cash',
       cashPaidAmount: 35,
     },
+    headers: enteringStudentHeaders,
     options: opts,
   });
   assert.equal(createSyrianOrder.status, 201);
@@ -1714,7 +1769,9 @@ test('ordersHandler supports atomic batch submission, supervisor-edit, delete-ba
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
-  const { setupInitialSupervisorPasscode } = await import('../server/supervisorAuth.ts');
+  const { setupInitialSupervisorPasscode, signStudentSessionToken } = await import(
+    '../server/supervisorAuth.ts'
+  );
   const { handleGetOrdersRequest, handleOrderActionRequest } = await import('../server/ordersHandler.ts');
 
   const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sakan-atomic-test-'));
@@ -1731,6 +1788,26 @@ test('ordersHandler supports atomic batch submission, supervisor-edit, delete-ba
   assert.equal(setup.ok, true);
   const supervisorAuthHeaders = { authorization: `Bearer ${setup.token}` };
   const opts = { runtimeDir, envPasscode: '', envSecret };
+
+  const studentVfToken = signStudentSessionToken({
+    email: 'vf@student.test',
+    name: 'يامن',
+    room: '404',
+    deviceId: 'dev_vf_student',
+    runtimeDir,
+    envPasscode: '',
+    envSecret,
+  }).token;
+  const studentBatchToken = signStudentSessionToken({
+    email: 'omar@student.test',
+    name: 'عمر خالد',
+    room: '405',
+    deviceId: 'dev_batch_1',
+    runtimeDir,
+    envPasscode: '',
+    envSecret,
+  }).token;
+  const studentBatchHeaders = { authorization: `Bearer ${studentBatchToken}` };
 
   // 1. Supervisor sets variable Vodafone Cash number and account holder name
   const vfTs = Date.now() + 2_000;
@@ -1754,9 +1831,21 @@ test('ordersHandler supports atomic batch submission, supervisor-edit, delete-ba
   assert.equal(staleVf.status, 200);
   assert.equal(staleVf.body.vodafoneCashNumber, '01098765432');
 
-  // Student GET exposes the variable Vodafone Cash number & name
+  // Unauthenticated Student GET omits Vodafone Cash PII & returns empty orders
+  const unauthStudentCheck = handleGetOrdersRequest({
+    query: { mode: 'student', deviceId: 'dev_vf_student' },
+    options: opts,
+  });
+  assert.equal(unauthStudentCheck.status, 200);
+  assert.equal(unauthStudentCheck.body.vodafoneCashNumber, undefined);
+  assert.equal(unauthStudentCheck.body.vodafoneCashName, undefined);
+  assert.equal(unauthStudentCheck.body.deletedOrderIds, undefined);
+  assert.deepEqual(unauthStudentCheck.body.orders, []);
+
+  // Authenticated Student GET exposes the variable Vodafone Cash number & name
   const studentCheck = handleGetOrdersRequest({
     query: { mode: 'student', deviceId: 'dev_vf_student' },
+    headers: { authorization: `Bearer ${studentVfToken}` },
     options: opts,
   });
   assert.equal(studentCheck.status, 200);
@@ -1795,6 +1884,7 @@ test('ordersHandler supports atomic batch submission, supervisor-edit, delete-ba
         },
       ],
     },
+    headers: studentBatchHeaders,
     options: opts,
   });
   assert.equal(batchRes.status, 200);
@@ -1908,6 +1998,7 @@ test('batch allows mixed existing non-Syrian + new Syrian items, anchors timesta
   const {
     verifySupervisorPasscodeLogin,
     verifySupervisorSessionToken,
+    signStudentSessionToken,
   } = await import('../server/supervisorAuth.ts');
   const {
     handleGetOrdersRequest,
@@ -1961,6 +2052,33 @@ test('batch allows mixed existing non-Syrian + new Syrian items, anchors timesta
   });
   assert.equal(prep.mergedAllSentOrders[0].createdAt, freshSubmitIso);
 
+  const studentMixHeaders = {
+    authorization: `Bearer ${
+      signStudentSessionToken({
+        email: 'youssef@student.test',
+        name: 'يوسف سامي',
+        room: '404',
+        deviceId: 'dev_mix_1',
+        runtimeDir: runtimeDirA,
+        envPasscode: sharedPass,
+        envSecret: '',
+      }).token
+    }`,
+  };
+  const studentAfterClearHeaders = {
+    authorization: `Bearer ${
+      signStudentSessionToken({
+        email: 'karim@student.test',
+        name: 'كريم طارق',
+        room: '405',
+        deviceId: 'dev_after_clear',
+        runtimeDir: runtimeDirA,
+        envPasscode: sharedPass,
+        envSecret: '',
+      }).token
+    }`,
+  };
+
   // 3. Student submits normal item BEFORE Syrian menu is enabled
   const firstBatch = handleOrderActionRequest({
     action: 'batch',
@@ -1980,6 +2098,7 @@ test('batch allows mixed existing non-Syrian + new Syrian items, anchors timesta
         },
       ],
     },
+    headers: studentMixHeaders,
     options: opts,
   });
   assert.equal(firstBatch.status, 200);
@@ -2021,6 +2140,7 @@ test('batch allows mixed existing non-Syrian + new Syrian items, anchors timesta
         },
       ],
     },
+    headers: studentMixHeaders,
     options: opts,
   });
   assert.equal(mixedBatch.status, 200);
@@ -2044,6 +2164,7 @@ test('batch allows mixed existing non-Syrian + new Syrian items, anchors timesta
         },
       ],
     },
+    headers: studentMixHeaders,
     options: opts,
   });
   assert.equal(invalidNewBatch.status, 400);
@@ -2079,6 +2200,7 @@ test('batch allows mixed existing non-Syrian + new Syrian items, anchors timesta
         },
       ],
     },
+    headers: studentAfterClearHeaders,
     options: opts,
   });
   assert.equal(postClearBatch.status, 200);
@@ -2093,6 +2215,217 @@ test('batch allows mixed existing non-Syrian + new Syrian items, anchors timesta
   const surviving = masterOrders.find((o) => o.id === 'ord_survives_clear');
   assert.ok(surviving);
   assert.equal(filterOrdersAfterClearEpoch(masterOrders, clampedEpoch).length, 1);
+});
+
+test('clampClearEpochMs and resolveEffectiveClearEpoch prevent stale or skewed browser epochs from hiding real orders', () => {
+  const now = 1_800_000_000_000;
+  // Future skewed localStorage timestamp (+1h) is clamped to now + 5s
+  assert.equal(clampClearEpochMs(now + 3_600_000, now), now + 5000);
+  assert.equal(clampClearEpochMs(0, now), 0);
+  assert.equal(clampClearEpochMs(-123, now), 0);
+
+  // Server has active orders on a fresh container (serverEpochMs = 0) while browser cached an old clear epoch -> trust server (0)
+  assert.equal(
+    resolveEffectiveClearEpoch({
+      localEpochMs: now - 10_000,
+      serverEpochMs: 0,
+      serverHasActiveOrders: true,
+      nowMs: now,
+    }),
+    0
+  );
+
+  // Browser clock skewed into future -> immediately trust server epoch
+  assert.equal(
+    resolveEffectiveClearEpoch({
+      localEpochMs: now + 600_000,
+      serverEpochMs: now - 5_000,
+      serverHasActiveOrders: false,
+      nowMs: now,
+    }),
+    now - 5_000
+  );
+
+  // Server legitimately cleared more recently than browser -> advance to server epoch
+  assert.equal(
+    resolveEffectiveClearEpoch({
+      localEpochMs: now - 60_000,
+      serverEpochMs: now - 5_000,
+      serverHasActiveOrders: false,
+      nowMs: now,
+    }),
+    now - 5_000
+  );
+});
+
+test('security hardening: unauthenticated writes return 401, student cannot spoof another deviceId, and OTP is generated/hashed/verified strictly on the server', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { signStudentSessionToken, verifyStudentSessionToken } = await import(
+    '../server/supervisorAuth.ts'
+  );
+  const {
+    handleGetOrdersRequest,
+    handleCreateOrderRequest,
+    handlePatchOrderRequest,
+    handleDeleteOrderRequest,
+    handleOrderActionRequest,
+  } = await import('../server/ordersHandler.ts');
+  const { handleSendOtpRequest, handleVerifyOtpRequest } = await import('../server/otpService.ts');
+  const { loadOtpStoreMap } = await import('../server/ordersStore.ts');
+
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sakan-security-test-'));
+  t.after(() => {
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
+
+  const envSecret = 'security_test_secret_at_least_32_chars_long';
+  const opts = { runtimeDir, envPasscode: 'DormMaster#2026', envSecret };
+
+  // 1. All unauthenticated student mutations must return 401
+  assert.equal(
+    handleOrderActionRequest({
+      action: 'batch',
+      body: { deviceId: 'dev_anon', orders: [] },
+      options: opts,
+    }).status,
+    401
+  );
+  assert.equal(
+    handleOrderActionRequest({
+      action: 'student-payment',
+      body: { deviceId: 'dev_anon', paymentMethod: 'cash', totalCashPaidAmount: 10 },
+      options: opts,
+    }).status,
+    401
+  );
+  assert.equal(
+    handleCreateOrderRequest({
+      body: { deviceId: 'dev_anon', roommateName: 'مجهول', roomNumber: '404', itemName: 'شيبسي', quantity: 1, unitPrice: 10 },
+      options: opts,
+    }).status,
+    401
+  );
+  assert.equal(
+    handlePatchOrderRequest({
+      id: 'ord_missing',
+      body: { deviceId: 'dev_anon', quantity: 2 },
+      options: opts,
+    }).status,
+    401
+  );
+  assert.equal(
+    handleDeleteOrderRequest({
+      id: 'ord_missing',
+      query: { deviceId: 'dev_anon' },
+      options: opts,
+    }).status,
+    401
+  );
+
+  // 2. Server-side OTP generation ignores client-supplied code/expiresAt, stores only codeHash, and issues a signed student token
+  let generatedCode = '';
+  const sendRes = await handleSendOtpRequest({
+    body: {
+      email: 'student.sec@example.com',
+      name: 'طالب أمان',
+      room: '404',
+      code: '111111', // attacker-supplied code must be ignored
+      expiresAt: Date.now() + 999_999_999,
+    },
+    runtimeDir,
+    skipEmailDispatch: true,
+    onGeneratedForTest: (c) => {
+      generatedCode = c;
+    },
+  });
+  assert.equal(sendRes.status, 200);
+  assert.match(generatedCode, /^\d{6}$/);
+  assert.notEqual(generatedCode, '111111');
+  assert.equal(sendRes.body.code, undefined);
+  assert.equal(sendRes.body.passcode, undefined);
+
+  const otpRecord = loadOtpStoreMap(runtimeDir)['student.sec@example.com'];
+  assert.ok(otpRecord);
+  assert.equal(otpRecord.code, undefined);
+  assert.equal(typeof otpRecord.codeHash, 'string');
+  assert.equal(otpRecord.codeHash?.length, 64);
+
+  // Attacker-supplied code fails verification
+  const wrongVerify = handleVerifyOtpRequest({
+    body: { email: 'student.sec@example.com', code: '111111', deviceId: 'dev_student_a' },
+    runtimeDir,
+    envSecret,
+    envPasscode: 'DormMaster#2026',
+  });
+  assert.equal(wrongVerify.status, 400);
+
+  // Real generated code succeeds and issues signed Student Bearer token
+  const okVerify = handleVerifyOtpRequest({
+    body: { email: 'student.sec@example.com', code: generatedCode, deviceId: 'dev_student_a' },
+    runtimeDir,
+    envSecret,
+    envPasscode: 'DormMaster#2026',
+  });
+  assert.equal(okVerify.status, 200);
+  assert.equal(okVerify.body.verified, true);
+  assert.equal(typeof okVerify.body.token, 'string');
+  const verifiedPayload = verifyStudentSessionToken(String(okVerify.body.token), opts);
+  assert.equal(verifiedPayload.valid, true);
+  assert.equal(verifiedPayload.payload?.deviceId, 'dev_student_a');
+
+  // 3. Student A cannot read or overwrite Student B's orders by spoofing deviceId
+  const tokenB = signStudentSessionToken({
+    email: 'student.b@example.com',
+    name: 'طالب ب',
+    room: '405',
+    deviceId: 'dev_student_b',
+    runtimeDir,
+    envSecret,
+    envPasscode: 'DormMaster#2026',
+  }).token;
+  const studentBHeaders = { authorization: `Bearer ${tokenB}` };
+  const studentAHeaders = { authorization: `Bearer ${String(okVerify.body.token)}` };
+
+  const bOrder = handleOrderActionRequest({
+    action: 'batch',
+    body: {
+      deviceId: 'dev_student_b',
+      paymentMethod: 'cash',
+      totalCashPaidAmount: 15,
+      orders: [
+        {
+          id: 'ord_secret_b',
+          deviceId: 'dev_student_b',
+          roommateName: 'طالب ب',
+          roomNumber: '405',
+          itemName: 'شيبسي عائلي',
+          quantity: 1,
+          unitPrice: 15,
+        },
+      ],
+    },
+    headers: studentBHeaders,
+    options: opts,
+  });
+  assert.equal(bOrder.status, 200);
+
+  const spoofedGet = handleGetOrdersRequest({
+    query: { mode: 'student', deviceId: 'dev_student_b' },
+    headers: studentAHeaders,
+    options: opts,
+  });
+  assert.equal(spoofedGet.status, 200);
+  assert.deepEqual(spoofedGet.body.orders, []);
+
+  const spoofedDelete = handleDeleteOrderRequest({
+    id: 'ord_secret_b',
+    query: { deviceId: 'dev_student_b' },
+    headers: studentAHeaders,
+    options: opts,
+  });
+  assert.equal(spoofedDelete.status, 403);
 });
 
 

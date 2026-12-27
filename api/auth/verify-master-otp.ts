@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { applySecurityHeaders } from '../../src/server/securityHeaders.ts';
+import { sanitizeTextInput } from '../../src/utils/emailOtpService.ts';
+import { signStudentSessionToken } from '../../src/server/supervisorAuth.ts';
 
 interface ServerlessRequest {
   method?: string;
@@ -99,7 +101,25 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
     }
 
     attemptMap.delete(clientIp);
-    res.status(200).json({ ok: true, verified: true });
+    const rawEmail = sanitizeTextInput(String(rawBody.email || ''), 120).toLowerCase();
+    const rawDeviceId = sanitizeTextInput(String(rawBody.deviceId || ''), 160).trim();
+    const rawName = sanitizeTextInput(String(rawBody.name || ''), 60).trim();
+    const rawRoom = sanitizeTextInput(String(rawBody.room || ''), 30).trim();
+    const studentSession = rawEmail
+      ? signStudentSessionToken({
+          email: rawEmail,
+          name: rawName,
+          room: rawRoom,
+          deviceId: rawDeviceId || `master_${now}`,
+          nowMs: now,
+        })
+      : null;
+
+    res.status(200).json({
+      ok: true,
+      verified: true,
+      ...(studentSession ? { token: studentSession.token, expiresAt: studentSession.expiresAt } : {}),
+    });
   } catch {
     res.status(400).json({ ok: false, verified: false, error: 'طلب غير صالح' });
   }

@@ -7,6 +7,7 @@ import { sanitizeTextInput, toEnglishDigits } from '../utils/emailOtpService.ts'
 import {
   DEFAULT_RUNTIME_DATA_DIR,
   extractBearerToken,
+  resolveAuthSession,
   verifySupervisorSessionToken,
 } from './supervisorAuth.ts';
 import {
@@ -85,6 +86,16 @@ function unauthorizedSupervisorResult(): HandlerResult {
   };
 }
 
+function unauthorizedUserResult(): HandlerResult {
+  return {
+    status: 401,
+    body: {
+      ok: false,
+      error: 'غير مصرح — يرجى تأكيد بريدك الإلكتروني أو تسجيل الدخول أولاً.',
+    },
+  };
+}
+
 function buildPublicStateSlice(state: PersistedAppState) {
   return {
     ordersUpdatedAt: state.ordersUpdatedAt,
@@ -97,10 +108,16 @@ function buildPublicStateSlice(state: PersistedAppState) {
     deliveryUpdatedAt: state.deliveryUpdatedAt,
     isSyrianMenuEnabled: state.isSyrianMenuEnabled,
     syrianMenuUpdatedAt: state.syrianMenuUpdatedAt,
-    vodafoneCashNumber: state.vodafoneCashNumber,
-    vodafoneCashName: state.vodafoneCashName,
     vodafoneCashUpdatedAt: state.vodafoneCashUpdatedAt,
     lastClearedAtMs: state.lastClearedAtMs,
+  };
+}
+
+function buildAuthenticatedStateSlice(state: PersistedAppState) {
+  return {
+    ...buildPublicStateSlice(state),
+    vodafoneCashNumber: state.vodafoneCashNumber,
+    vodafoneCashName: state.vodafoneCashName,
     deletedOrderIds: state.deletedOrderIds,
   };
 }
@@ -205,14 +222,31 @@ export function handleGetOrdersRequest(params: {
     : params.query.mode;
   const mode = String(rawMode || 'student').trim();
 
+  const authSession = resolveAuthSession(params.headers, {
+    runtimeDir,
+    envSecret: params.options?.envSecret,
+    envPasscode: params.options?.envPasscode,
+  });
+
   if (mode === 'master') {
-    if (!isSupervisorRequest(params.headers, params.options)) {
+    if (authSession.role !== 'supervisor') {
       return unauthorizedSupervisorResult();
     }
     return {
       status: 200,
       body: {
         orders: state.orders,
+        ...buildAuthenticatedStateSlice(state),
+      },
+    };
+  }
+
+  // Unauthenticated callers only receive non-sensitive public session flags (never Vodafone Cash details, deletedOrderIds, or orders)
+  if (authSession.role === 'none') {
+    return {
+      status: 200,
+      body: {
+        orders: [],
         ...buildPublicStateSlice(state),
       },
     };
@@ -221,10 +255,14 @@ export function handleGetOrdersRequest(params: {
   const rawDeviceId = Array.isArray(params.query.deviceId)
     ? params.query.deviceId[0]
     : params.query.deviceId;
-  const deviceId = sanitizeTextInput(String(rawDeviceId || ''), 160).trim();
+  const requestedDeviceId = sanitizeTextInput(String(rawDeviceId || ''), 160).trim();
+  const effectiveDeviceId =
+    authSession.role === 'student' && authSession.payload.deviceId
+      ? authSession.payload.deviceId
+      : requestedDeviceId;
 
-  const myDeviceOrders = deviceId
-    ? state.orders.filter((order) => order.deviceId && order.deviceId === deviceId)
+  const myDeviceOrders = effectiveDeviceId
+    ? state.orders.filter((order) => order.deviceId && order.deviceId === effectiveDeviceId)
     : [];
 
   // Strictly omit other students' orders/PII in student mode
@@ -232,7 +270,7 @@ export function handleGetOrdersRequest(params: {
     status: 200,
     body: {
       orders: myDeviceOrders,
-      ...buildPublicStateSlice(state),
+      ...buildAuthenticatedStateSlice(state),
     },
   };
 }
@@ -244,7 +282,15 @@ export function handleCreateOrderRequest(params: {
 }): HandlerResult {
   const runtimeDir = params.options?.runtimeDir || DEFAULT_RUNTIME_DATA_DIR;
   const state = loadFullAppState(runtimeDir);
-  const isSupervisor = isSupervisorRequest(params.headers, params.options);
+  const authSession = resolveAuthSession(params.headers, {
+    runtimeDir,
+    envSecret: params.options?.envSecret,
+    envPasscode: params.options?.envPasscode,
+  });
+  if (authSession.role === 'none') {
+    return unauthorizedUserResult();
+  }
+  const isSupervisor = authSession.role === 'supervisor';
 
   if (!isSupervisor && (state.isOrdersLocked || state.sessionStatus !== 'open')) {
     return {
@@ -256,7 +302,11 @@ export function handleCreateOrderRequest(params: {
   }
 
   const body = params.body || {};
-  const deviceId = sanitizeTextInput(String(body.deviceId || ''), 160).trim();
+  const requestedDeviceId = sanitizeTextInput(String(body.deviceId || ''), 160).trim();
+  const deviceId =
+    authSession.role === 'student' && authSession.payload.deviceId
+      ? authSession.payload.deviceId
+      : requestedDeviceId;
   if (!deviceId) {
     return {
       status: 400,
@@ -398,7 +448,15 @@ export function handlePatchOrderRequest(params: {
 }): HandlerResult {
   const runtimeDir = params.options?.runtimeDir || DEFAULT_RUNTIME_DATA_DIR;
   const state = loadFullAppState(runtimeDir);
-  const isSupervisor = isSupervisorRequest(params.headers, params.options);
+  const authSession = resolveAuthSession(params.headers, {
+    runtimeDir,
+    envSecret: params.options?.envSecret,
+    envPasscode: params.options?.envPasscode,
+  });
+  if (authSession.role === 'none') {
+    return unauthorizedUserResult();
+  }
+  const isSupervisor = authSession.role === 'supervisor';
 
   if (!isSupervisor && (state.isOrdersLocked || state.sessionStatus !== 'open')) {
     return {
@@ -414,7 +472,11 @@ export function handlePatchOrderRequest(params: {
     return { status: 404, body: { error: 'الطلب غير موجود' } };
   }
 
-  const deviceId = sanitizeTextInput(String(params.body?.deviceId || ''), 160).trim();
+  const requestedDeviceId = sanitizeTextInput(String(params.body?.deviceId || ''), 160).trim();
+  const deviceId =
+    authSession.role === 'student' && authSession.payload.deviceId
+      ? authSession.payload.deviceId
+      : requestedDeviceId;
   const roommateName = sanitizeTextInput(String(params.body?.roommateName || ''), 60);
   const roomNumber = sanitizeTextInput(String(params.body?.roomNumber || ''), 30);
 
@@ -517,7 +579,15 @@ export function handleDeleteOrderRequest(params: {
 }): HandlerResult {
   const runtimeDir = params.options?.runtimeDir || DEFAULT_RUNTIME_DATA_DIR;
   const state = loadFullAppState(runtimeDir);
-  const isSupervisor = isSupervisorRequest(params.headers, params.options);
+  const authSession = resolveAuthSession(params.headers, {
+    runtimeDir,
+    envSecret: params.options?.envSecret,
+    envPasscode: params.options?.envPasscode,
+  });
+  if (authSession.role === 'none') {
+    return unauthorizedUserResult();
+  }
+  const isSupervisor = authSession.role === 'supervisor';
 
   if (!isSupervisor && (state.isOrdersLocked || state.sessionStatus !== 'open')) {
     return {
@@ -564,10 +634,14 @@ export function handleDeleteOrderRequest(params: {
     ? params.query.roomNumber[0]
     : params.query.roomNumber;
 
-  const deviceId = sanitizeTextInput(
+  const requestedDeviceId = sanitizeTextInput(
     String(rawQueryDevice || params.body?.deviceId || ''),
     160
   ).trim();
+  const deviceId =
+    authSession.role === 'student' && authSession.payload.deviceId
+      ? authSession.payload.deviceId
+      : requestedDeviceId;
   const roommateName = sanitizeTextInput(
     String(rawQueryName || params.body?.roommateName || ''),
     60
@@ -617,7 +691,15 @@ export function handleOrderActionRequest(params: {
   const body = params.body || {};
 
   if (params.action === 'batch') {
-    const isSupervisor = isSupervisorRequest(params.headers, params.options);
+    const authSession = resolveAuthSession(params.headers, {
+      runtimeDir,
+      envSecret: params.options?.envSecret,
+      envPasscode: params.options?.envPasscode,
+    });
+    if (authSession.role === 'none') {
+      return unauthorizedUserResult();
+    }
+    const isSupervisor = authSession.role === 'supervisor';
     if (!isSupervisor && (state.isOrdersLocked || state.sessionStatus !== 'open')) {
       return {
         status: 403,
@@ -627,7 +709,11 @@ export function handleOrderActionRequest(params: {
       };
     }
 
-    const deviceId = sanitizeTextInput(String(body.deviceId || ''), 160).trim();
+    const requestedDeviceId = sanitizeTextInput(String(body.deviceId || ''), 160).trim();
+    const deviceId =
+      authSession.role === 'student' && authSession.payload.deviceId
+        ? authSession.payload.deviceId
+        : requestedDeviceId;
     if (!deviceId) {
       return { status: 400, body: { error: 'معرف الجهاز مطلوب لإضافة الطلبات.' } };
     }
@@ -714,16 +800,12 @@ export function handleOrderActionRequest(params: {
 
       const s = validation.sanitized;
 
-      const rawCreatedMs =
-        typeof rawItem.createdAt === 'string' ? Date.parse(rawItem.createdAt) : NaN;
       const existingCreatedMs = existing ? Date.parse(existing.createdAt || '') : NaN;
       const createdAtIso = existing
         ? Number.isFinite(existingCreatedMs) && existingCreatedMs > state.lastClearedAtMs
           ? existing.createdAt
           : nowIso
-        : Number.isFinite(rawCreatedMs) && rawCreatedMs > state.lastClearedAtMs
-          ? new Date(rawCreatedMs).toISOString()
-          : nowIso;
+        : nowIso;
 
       const resolvedCashPaid = existing?.isPaid
         ? existing.cashPaidAmount
@@ -807,13 +889,25 @@ export function handleOrderActionRequest(params: {
   }
 
   if (params.action === 'student-payment') {
-    if (state.isOrdersLocked || state.sessionStatus !== 'open') {
+    const authSession = resolveAuthSession(params.headers, {
+      runtimeDir,
+      envSecret: params.options?.envSecret,
+      envPasscode: params.options?.envPasscode,
+    });
+    if (authSession.role === 'none') {
+      return unauthorizedUserResult();
+    }
+    if (authSession.role !== 'supervisor' && (state.isOrdersLocked || state.sessionStatus !== 'open')) {
       return {
         status: 403,
         body: { error: 'الطلبات مقفولة حالياً من المشرف.' },
       };
     }
-    const deviceId = sanitizeTextInput(String(body.deviceId || ''), 160).trim();
+    const requestedDeviceId = sanitizeTextInput(String(body.deviceId || ''), 160).trim();
+    const deviceId =
+      authSession.role === 'student' && authSession.payload.deviceId
+        ? authSession.payload.deviceId
+        : requestedDeviceId;
     if (!deviceId) {
       return { status: 400, body: { error: 'معرف الجهاز مطلوب' } };
     }

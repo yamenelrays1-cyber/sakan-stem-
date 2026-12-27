@@ -1112,6 +1112,35 @@ export function filterOrdersAfterClearEpoch(
   });
 }
 
+export function clampClearEpochMs(rawEpochMs: number, nowMs: number = Date.now()): number {
+  if (!Number.isFinite(rawEpochMs) || rawEpochMs <= 0) {
+    return 0;
+  }
+  return Math.min(rawEpochMs, nowMs + 5000);
+}
+
+export function resolveEffectiveClearEpoch(params: {
+  localEpochMs: number;
+  serverEpochMs: number;
+  serverHasActiveOrders: boolean;
+  nowMs?: number;
+}): number {
+  const now = params.nowMs ?? Date.now();
+  const safeLocal = clampClearEpochMs(params.localEpochMs, now);
+  const safeServer = clampClearEpochMs(params.serverEpochMs, now);
+
+  // If the server is authoritative with a valid epoch and active orders exist (e.g. after server reset or skewed local clock),
+  // prefer the server epoch so valid incoming orders are never hidden by a stale browser epoch.
+  if (params.serverHasActiveOrders && safeServer < safeLocal) {
+    return safeServer;
+  }
+  // If browser clock was previously skewed into the future (> now + 5s), trust the server epoch immediately.
+  if (Number.isFinite(params.localEpochMs) && params.localEpochMs > now + 5000) {
+    return safeServer;
+  }
+  return Math.max(safeLocal, safeServer);
+}
+
 /**
  * Merges a newly added item into the student's local unsent draft cart without publishing to Supervisor.
  */

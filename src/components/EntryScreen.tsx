@@ -1,6 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import emailjs from '@emailjs/browser';
 import { type DormRoom } from '../types/orders';
 import type { AppEdition } from './TopBar';
 import { OtpVerificationCardDemo } from './InteractiveShowcase';
@@ -10,7 +9,6 @@ import {
   SAVED_STUDENT_EMAIL_KEY,
 } from './OrderFormCard';
 import {
-  isEmailJsConfigured,
   formatEmailJsError,
   isOwnerAccountEmail,
   OTP_EXPIRY_MS,
@@ -35,165 +33,6 @@ const LEGACY_REGISTERED_ACCOUNTS_V2 = 'sakan_registered_student_accounts_v2';
 const LEGACY_REGISTERED_ACCOUNTS_V3 = 'sakan_registered_student_accounts_v3';
 export const VERIFIED_SESSION_STORAGE_KEY = 'sakan_verified_session_v20';
 export const SAVED_STUDENT_PASSWORD_KEY = 'sakan_saved_student_password_v20';
-
-// EmailJS configuration (reads env overrides if provided, defaults to project EmailJS account)
-const EMAILJS_SERVICE_ID =
-  (import.meta.env.VITE_EMAILJS_SERVICE_ID as string | undefined)?.trim() || 'service_740ewfp';
-const EMAILJS_TEMPLATE_ID =
-  (import.meta.env.VITE_EMAILJS_TEMPLATE_ID as string | undefined)?.trim() || 'template_dzloey5';
-const EMAILJS_PUBLIC_KEY =
-  (import.meta.env.VITE_EMAILJS_PUBLIC_KEY as string | undefined)?.trim() || '_SN178QkGFdMU8a4u';
-
-interface EmailJsSendOutcome {
-  ok: boolean;
-  configured: boolean;
-  sentViaProxy?: boolean;
-  errorAr?: string;
-}
-
-async function sendOtpViaEmailJS(
-  targetEmail: string,
-  passcode: string,
-  expiresAtTimestamp: number
-): Promise<EmailJsSendOutcome> {
-  const configured = isEmailJsConfigured({
-    serviceId: EMAILJS_SERVICE_ID,
-    templateId: EMAILJS_TEMPLATE_ID,
-    publicKey: EMAILJS_PUBLIC_KEY,
-  });
-
-  if (!configured) {
-    return { ok: false, configured: false };
-  }
-
-  const cleanEmail = sanitizeTextInput(targetEmail, 120);
-  const expiryDate = new Date(expiresAtTimestamp);
-  const time = expiryDate.toLocaleTimeString('en-US', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-
-  let directFormattedError: ReturnType<typeof formatEmailJsError> | null = null;
-
-  try {
-    const response = await emailjs.send(
-      EMAILJS_SERVICE_ID,
-      EMAILJS_TEMPLATE_ID,
-      {
-        email: cleanEmail,   // يطابق {{email}} في خانة To Email
-        passcode: passcode,  // يطابق {{passcode}} في نص القالب
-        time: time,          // يطابق {{time}} في نص القالب
-      },
-      EMAILJS_PUBLIC_KEY
-    );
-    if (response.status >= 200 && response.status < 300) {
-      return { ok: true, configured: true, sentViaProxy: false };
-    }
-    directFormattedError = formatEmailJsError(response);
-  } catch (err: unknown) {
-    directFormattedError = formatEmailJsError(err);
-  }
-
-  // Automatic fallback: if the student's browser/Wi-Fi/ad-blocker blocks api.emailjs.com directly,
-  // relay the exact EmailJS request through same-origin /api/auth/send-otp
-  if (!directFormattedError || directFormattedError.code === 'NETWORK_ERROR') {
-    try {
-      const proxyResp = await fetch('/api/auth/send-otp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: cleanEmail,
-          code: passcode,
-          time,
-          expiresAt: expiresAtTimestamp,
-          sendViaServerProxy: true,
-        }),
-      });
-      const proxyData = (await proxyResp.json().catch(() => null)) as {
-        ok?: boolean;
-        emailSent?: boolean;
-        status?: number;
-        error?: string;
-      } | null;
-
-      if (proxyResp.ok && proxyData?.ok && proxyData?.emailSent) {
-        return { ok: true, configured: true, sentViaProxy: true };
-      }
-
-      if (proxyData?.error) {
-        const proxyFormatted = formatEmailJsError({
-          status: proxyData.status || proxyResp.status,
-          text: proxyData.error,
-        });
-        return {
-          ok: false,
-          configured: true,
-          errorAr: proxyFormatted.technicalDetails
-            ? `${proxyFormatted.messageAr} (${proxyFormatted.technicalDetails})`
-            : proxyFormatted.messageAr,
-        };
-      }
-    } catch {
-      // Keep directFormattedError below
-    }
-  }
-
-  return {
-    ok: false,
-    configured: true,
-    errorAr: directFormattedError?.technicalDetails
-      ? `${directFormattedError.messageAr} (${directFormattedError.technicalDetails})`
-      : directFormattedError?.messageAr ||
-        'تعذر الاتصال بخدمة EmailJS — يرجى المحاولة مرة أخرى.',
-  };
-}
-
-async function triggerPhoneOtpNotification(email: string, otpCode: string): Promise<void> {
-  try {
-    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-      navigator.vibrate([200, 100, 200]);
-    }
-  } catch {
-    // ignore vibration errors
-  }
-
-  try {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
-    if (Notification.permission === 'default') {
-      try {
-        await Notification.requestPermission();
-      } catch {
-        // ignore
-      }
-    }
-    if (Notification.permission === 'granted') {
-      const title = `📩 كود التحقق (OTP): ${otpCode}`;
-      const body = `رمز تأكيد حسابك (${email}) في طلبات السكن هو: ${otpCode}`;
-      if ('serviceWorker' in navigator) {
-        const reg = await navigator.serviceWorker.getRegistration();
-        if (reg && typeof reg.showNotification === 'function') {
-          await reg.showNotification(title, {
-            body,
-            icon: '/sakan-icon-192.png',
-            badge: '/sakan-icon-192.png',
-            dir: 'rtl',
-            lang: 'ar',
-            tag: 'sakan-otp-' + Date.now(),
-          });
-          return;
-        }
-      }
-      new Notification(title, {
-        body,
-        icon: '/sakan-icon-192.png',
-        dir: 'rtl',
-        lang: 'ar',
-      });
-    }
-  } catch {
-    // ignore notification errors
-  }
-}
 
 export interface StoredStudentAccount extends RegisteredStudentAccountRecord {
   room: DormRoom;
@@ -283,7 +122,14 @@ interface EntryScreenProps {
   initialName: string;
   initialRoom: DormRoom | '';
   initialEmail?: string;
-  onSaveStudentProfileAndEnter: (name: string, room: DormRoom, email: string) => void;
+  resolveStudentDeviceId?: (name: string, room: string) => string;
+  onSaveStudentProfileAndEnter: (
+    name: string,
+    room: DormRoom,
+    email: string,
+    studentToken?: string,
+    serverDeviceId?: string
+  ) => void;
   onEnterEdition: (edition: AppEdition) => void;
   onOpenInstallModal?: () => void;
   isInstalled?: boolean;
@@ -292,6 +138,7 @@ interface EntryScreenProps {
 }
 
 export const EntryScreen: React.FC<EntryScreenProps> = ({
+  resolveStudentDeviceId,
   onSaveStudentProfileAndEnter,
   onEnterEdition,
   onOpenInstallModal,
@@ -314,12 +161,14 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
   const [isLampOn, setIsLampOn] = useState<boolean>(false);
   const [isSwinging, setIsSwinging] = useState<boolean>(false);
 
-  // OTP state for Sign Up (4-digit OTP) and Forgot Password (OTP recovery)
+  // Server-only OTP state (actual code is generated & hashed exclusively on the server)
   const [sentOtpCode, setSentOtpCode] = useState<string>('');
   const [otpExpiresAt, setOtpExpiresAt] = useState<number>(0);
-  const [autoFillOtpCode, setAutoFillOtpCode] = useState<string | null>(null);
   const [isOtpVerifiedForReset, setIsOtpVerifiedForReset] = useState<boolean>(false);
   const [isSendingOtp, setIsSendingOtp] = useState<boolean>(false);
+  const verifiedStudentTokenRef = useRef<string | null>(null);
+  const verifiedServerDeviceIdRef = useRef<string | null>(null);
+  const verifiedStudentEmailRef = useRef<string | null>(null);
 
   // Rate Limit: 60-second cooldown on OTP sending + max 3 failed attempts lockout for 60s
   const [, setSendCooldownSeconds] = useState<number>(0);
@@ -366,58 +215,75 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
   const dispatchGmailVerificationMessage = async (
     targetEmail: string,
     targetName?: string
-  ): Promise<{ ok: boolean; code?: string; errorAr?: string }> => {
+  ): Promise<{ ok: boolean; errorAr?: string }> => {
     setIsSendingOtp(true);
-    setAutoFillOtpCode(null);
+    verifiedStudentTokenRef.current = null;
+    verifiedServerDeviceIdRef.current = null;
+    verifiedStudentEmailRef.current = null;
 
     try {
-      // 1. توليد كود OTP عشوائي من 6 أرقام
-      const passcode = Math.floor(100000 + Math.random() * 900000).toString();
-      // 2. حساب وقت الانتهاء بالمللي ثانية (15 دقيقة لمطابقة قالب الإيميل)
-      const expiresAtTimestamp = Date.now() + OTP_EXPIRY_MS;
-      const cleanName = sanitizeTextInput(targetName || name || targetEmail.split('@')[0], 60);
+      const cleanEmail = sanitizeTextInput(targetEmail, 120).toLowerCase();
+      const cleanName = sanitizeTextInput(targetName || name || cleanEmail.split('@')[0], 60);
       const cleanRoom = normalizeDormRoomInput(room) || sanitizeTextInput(room, 16);
 
-      // Send OTP email exclusively via EmailJS with exact { email, passcode, time }
-      const emailJsOutcome = await sendOtpViaEmailJS(targetEmail, passcode, expiresAtTimestamp);
+      // Strictly request OTP generation & email delivery from the server
+      const resp = await fetch('/api/auth/send-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          name: cleanName,
+          room: cleanRoom,
+        }),
+      });
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        emailSent?: boolean;
+        expiresAt?: number;
+        cooldownSeconds?: number;
+        status?: number;
+        error?: string;
+      } | null;
 
-      if (!emailJsOutcome.configured) {
+      if (!resp.ok || !data?.ok) {
+        if (resp.status === 429 && data?.error) {
+          return { ok: false, errorAr: data.error };
+        }
+        const formatted = formatEmailJsError({
+          status: data?.status || resp.status,
+          text: data?.error || '',
+        });
         return {
           ok: false,
           errorAr:
-            'بيانات EmailJS غير مكتملة — يرجى إضافة Service ID و Template ID و Public Key في إعدادات البيئة (VITE_EMAILJS_SERVICE_ID, VITE_EMAILJS_TEMPLATE_ID, VITE_EMAILJS_PUBLIC_KEY).',
+            data?.error && resp.status < 500 && !data?.status
+              ? data.error
+              : formatted.technicalDetails
+                ? `${formatted.messageAr} (${formatted.technicalDetails})`
+                : formatted.messageAr,
         };
       }
 
-      if (!emailJsOutcome.ok) {
-        return {
-          ok: false,
-          errorAr:
-            emailJsOutcome.errorAr ||
-            'تعذر إرسال كود التحقق عبر EmailJS — يرجى التأكد من إعدادات القالب والمفاتيح.',
-        };
-      }
+      const serverExpiresAt =
+        typeof data.expiresAt === 'number' && data.expiresAt > Date.now()
+          ? data.expiresAt
+          : Date.now() + OTP_EXPIRY_MS;
 
-      setSentOtpCode(passcode);
-      setOtpExpiresAt(expiresAtTimestamp);
-      setSendCooldownSeconds(OTP_RESEND_COOLDOWN_SECONDS);
+      setSentOtpCode('__SERVER_ONLY__');
+      setOtpExpiresAt(serverExpiresAt);
+      setSendCooldownSeconds(
+        typeof data.cooldownSeconds === 'number' && data.cooldownSeconds > 0
+          ? data.cooldownSeconds
+          : OTP_RESEND_COOLDOWN_SECONDS
+      );
       playIncomingMailSound();
-      void triggerPhoneOtpNotification(targetEmail, passcode);
-      if (!emailJsOutcome.sentViaProxy) {
-        void fetch('/api/auth/send-otp', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: targetEmail,
-            code: passcode,
-            expiresAt: expiresAtTimestamp,
-            name: cleanName,
-            room: cleanRoom,
-          }),
-        }).catch(() => {});
-      }
 
-      return { ok: true, code: passcode };
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        errorAr: 'تعذر الاتصال بالسيرفر لإرسال كود التحقق — يرجى المحاولة مرة أخرى.',
+      };
     } finally {
       setIsSendingOtp(false);
     }
@@ -546,7 +412,9 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
       onSaveStudentProfileAndEnter(
         newAccount.name,
         newAccount.room,
-        newAccount.email
+        newAccount.email,
+        verifiedStudentTokenRef.current || undefined,
+        verifiedServerDeviceIdRef.current || undefined
       );
     } catch {
       setError('حدث خطأ أثناء حفظ الحساب الجديد — يرجى المحاولة مرة أخرى.');
@@ -614,10 +482,15 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
       setAuthFailedAttempts(0);
       setAuthLockedUntilMs(0);
       persistActiveStudentSessionToLocalStorage(activeAccount);
+      const matchesVerifiedEmail =
+        verifiedStudentEmailRef.current === activeAccount.email &&
+        Boolean(verifiedStudentTokenRef.current);
       onSaveStudentProfileAndEnter(
         activeAccount.name,
         activeAccount.room,
-        activeAccount.email
+        activeAccount.email,
+        matchesVerifiedEmail ? verifiedStudentTokenRef.current || undefined : undefined,
+        matchesVerifiedEmail ? verifiedServerDeviceIdRef.current || undefined : undefined
       );
     } catch {
       setError('حدث خطأ أثناء تسجيل الدخول — يرجى المحاولة مرة أخرى.');
@@ -995,12 +868,10 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                 className="w-full space-y-3"
               >
                 <OtpVerificationCardDemo
-                  expectedCode={sentOtpCode}
-                  enforceExpectedMatch={true}
+                  enforceExpectedMatch={false}
                   expiresAt={otpExpiresAt}
                   initialCooldownSeconds={OTP_RESEND_COOLDOWN_SECONDS}
                   subtitleText={`تم إرسال كود من 6 أرقام إلى ${email.trim()} — راجع صندوق الوارد أو Spam`}
-                  autoFillCode={autoFillOtpCode}
                   onResendOtp={async () => {
                     const resendResult = await dispatchGmailVerificationMessage(
                       email.trim(),
@@ -1014,20 +885,73 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                     }
                   }}
                   onVerifyFallbackOtp={async (code) => {
+                    const cleanEmail = email.trim().toLowerCase();
+                    const cleanName = sanitizeTextInput(name, 60);
+                    const cleanRoom = normalizeDormRoomInput(room) || sanitizeTextInput(room, 16);
+                    const requestedDeviceId =
+                      resolveStudentDeviceId && cleanName && cleanRoom
+                        ? resolveStudentDeviceId(cleanName, cleanRoom)
+                        : '';
                     try {
-                      const resp = await fetch('/api/auth/verify-master-otp', {
+                      const resp = await fetch('/api/auth/verify-otp', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ code, email: email.trim() }),
+                        body: JSON.stringify({
+                          code,
+                          email: cleanEmail,
+                          name: cleanName,
+                          room: cleanRoom,
+                          deviceId: requestedDeviceId,
+                        }),
                       });
                       const data = (await resp.json().catch(() => null)) as {
                         ok?: boolean;
                         verified?: boolean;
+                        token?: string;
+                        deviceId?: string;
                       } | null;
-                      return Boolean(resp.ok && data?.ok && data?.verified);
+                      if (resp.ok && data?.ok && data?.verified && data?.token) {
+                        verifiedStudentTokenRef.current = data.token;
+                        verifiedServerDeviceIdRef.current = data.deviceId || requestedDeviceId || null;
+                        verifiedStudentEmailRef.current = cleanEmail;
+                        return true;
+                      }
                     } catch {
-                      return false;
+                      // continue to owner fallback check if applicable
                     }
+
+                    if (isOwnerAccountEmail(cleanEmail)) {
+                      try {
+                        const resp = await fetch('/api/auth/verify-master-otp', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            code,
+                            email: cleanEmail,
+                            name: cleanName,
+                            room: cleanRoom,
+                            deviceId: requestedDeviceId,
+                          }),
+                        });
+                        const data = (await resp.json().catch(() => null)) as {
+                          ok?: boolean;
+                          verified?: boolean;
+                          token?: string;
+                          deviceId?: string;
+                        } | null;
+                        if (resp.ok && data?.ok && data?.verified) {
+                          if (data.token) {
+                            verifiedStudentTokenRef.current = data.token;
+                            verifiedServerDeviceIdRef.current = data.deviceId || requestedDeviceId || null;
+                            verifiedStudentEmailRef.current = cleanEmail;
+                          }
+                          return true;
+                        }
+                      } catch {
+                        return false;
+                      }
+                    }
+                    return false;
                   }}
                   onVerifiedImmediate={() => {
                     if (step === 'otp-reset') {

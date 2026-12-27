@@ -5,7 +5,8 @@ import type { RoommateOrderItem, SessionStatus } from '../types/orders.ts';
 import { DEFAULT_RUNTIME_DATA_DIR } from './supervisorAuth.ts';
 
 export interface StoredOtpChallenge {
-  code: string;
+  codeHash?: string;
+  code?: string;
   email: string;
   name: string;
   room: string;

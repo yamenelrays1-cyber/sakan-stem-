@@ -13,6 +13,7 @@ const CREDENTIAL_FILENAME = 'supervisor-credential.json';
 const SESSION_SECRET_FILENAME = 'session-secret.json';
 const ATTEMPTS_FILENAME = 'supervisor-auth-attempts.json';
 export const SUPERVISOR_TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+export const STUDENT_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 export interface StoredSupervisorCredential {
   salt: string;
@@ -22,6 +23,17 @@ export interface StoredSupervisorCredential {
 
 export interface SupervisorTokenPayload {
   role: 'supervisor';
+  iat: number;
+  exp: number;
+  jti: string;
+}
+
+export interface StudentTokenPayload {
+  role: 'student';
+  email: string;
+  name: string;
+  room: string;
+  deviceId: string;
   iat: number;
   exp: number;
   jti: string;
@@ -324,6 +336,129 @@ export function extractBearerToken(
   const customHeader = headers['x-supervisor-token'];
   const customStr = Array.isArray(customHeader) ? customHeader[0] : customHeader;
   return typeof customStr === 'string' ? customStr.trim() : '';
+}
+
+export function signStudentSessionToken(params: {
+  email: string;
+  name: string;
+  room: string;
+  deviceId: string;
+  runtimeDir?: string;
+  envSecret?: string;
+  envPasscode?: string;
+  nowMs?: number;
+  ttlMs?: number;
+}): { token: string; expiresAt: number } {
+  const now = params.nowMs ?? Date.now();
+  const ttl = params.ttlMs ?? STUDENT_TOKEN_TTL_MS;
+  const expiresAt = now + ttl;
+  const payload: StudentTokenPayload = {
+    role: 'student',
+    email: String(params.email || '').trim().toLowerCase().slice(0, 120),
+    name: String(params.name || '').trim().slice(0, 60),
+    room: String(params.room || '').trim().slice(0, 30),
+    deviceId: String(params.deviceId || '').trim().slice(0, 160),
+    iat: now,
+    exp: expiresAt,
+    jti: crypto.randomBytes(12).toString('hex'),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const secret = getOrCreateSessionSecret({
+    runtimeDir: params.runtimeDir,
+    envSecret: params.envSecret,
+    envPasscode: params.envPasscode,
+  });
+  const sigB64 = crypto
+    .createHmac('sha256', secret)
+    .update(payloadB64, 'utf8')
+    .digest('base64url');
+  return {
+    token: `v1.${payloadB64}.${sigB64}`,
+    expiresAt,
+  };
+}
+
+export function verifyStudentSessionToken(
+  token: string | undefined | null,
+  options?: {
+    runtimeDir?: string;
+    envSecret?: string;
+    envPasscode?: string;
+    nowMs?: number;
+  }
+): { valid: boolean; payload?: StudentTokenPayload } {
+  if (!token || typeof token !== 'string') return { valid: false };
+  const trimmed = token.trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1') {
+    return { valid: false };
+  }
+
+  const [, payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return { valid: false };
+
+  try {
+    const secret = getOrCreateSessionSecret({
+      runtimeDir: options?.runtimeDir,
+      envSecret: options?.envSecret,
+      envPasscode: options?.envPasscode,
+    });
+    const expectedSig = crypto
+      .createHmac('sha256', secret)
+      .update(payloadB64, 'utf8')
+      .digest('base64url');
+
+    const bufActual = Buffer.from(sigB64, 'utf8');
+    const bufExpected = Buffer.from(expectedSig, 'utf8');
+    if (bufActual.length !== bufExpected.length || !crypto.timingSafeEqual(bufActual, bufExpected)) {
+      return { valid: false };
+    }
+
+    const decoded = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as Partial<StudentTokenPayload>;
+
+    const now = options?.nowMs ?? Date.now();
+    if (
+      decoded.role !== 'student' ||
+      typeof decoded.email !== 'string' ||
+      !decoded.email ||
+      typeof decoded.exp !== 'number' ||
+      typeof decoded.iat !== 'number' ||
+      decoded.exp <= now
+    ) {
+      return { valid: false };
+    }
+
+    return { valid: true, payload: decoded as StudentTokenPayload };
+  } catch {
+    return { valid: false };
+  }
+}
+
+export function resolveAuthSession(
+  headers?: Record<string, string | string[] | undefined>,
+  options?: {
+    runtimeDir?: string;
+    envSecret?: string;
+    envPasscode?: string;
+    nowMs?: number;
+  }
+):
+  | { role: 'supervisor'; payload: SupervisorTokenPayload }
+  | { role: 'student'; payload: StudentTokenPayload }
+  | { role: 'none' } {
+  const token = extractBearerToken(headers);
+  if (!token) return { role: 'none' };
+  const supCheck = verifySupervisorSessionToken(token, options);
+  if (supCheck.valid && supCheck.payload) {
+    return { role: 'supervisor', payload: supCheck.payload };
+  }
+  const stuCheck = verifyStudentSessionToken(token, options);
+  if (stuCheck.valid && stuCheck.payload) {
+    return { role: 'student', payload: stuCheck.payload };
+  }
+  return { role: 'none' };
 }
 
 export function setupInitialSupervisorPasscode(

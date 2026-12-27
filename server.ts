@@ -7,9 +7,6 @@ import webpush from 'web-push';
 import type { SessionStatus } from './src/types/orders.ts';
 import {
   sanitizeTextInput,
-  validateEmailInput,
-  OTP_EXPIRY_MS,
-  OTP_RESEND_COOLDOWN_SECONDS,
   evaluateAttemptRateLimit,
 } from './src/utils/emailOtpService.ts';
 import {
@@ -22,8 +19,13 @@ import {
   DEFAULT_RUNTIME_DATA_DIR,
   getSupervisorConfigStatus,
   setupInitialSupervisorPasscode,
+  signStudentSessionToken,
   verifySupervisorPasscodeLogin,
 } from './src/server/supervisorAuth.ts';
+import {
+  handleSendOtpRequest,
+  handleVerifyOtpRequest,
+} from './src/server/otpService.ts';
 import {
   loadFullAppState,
   loadOtpAttemptMap,
@@ -47,6 +49,10 @@ import {
   handlePatchOrderRequest,
   type OrderBroadcastEventType,
 } from './src/server/ordersHandler.ts';
+import {
+  pullSharedSnapshotToDisk,
+  pushDiskSnapshotToSharedKv,
+} from './src/server/sharedKvStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -92,11 +98,8 @@ function broadcastOrdersUpdate(eventType: OrderBroadcastEventType, state: Persis
     deliveryUpdatedAt: state.deliveryUpdatedAt,
     isSyrianMenuEnabled: state.isSyrianMenuEnabled,
     syrianMenuUpdatedAt: state.syrianMenuUpdatedAt,
-    vodafoneCashNumber: state.vodafoneCashNumber,
-    vodafoneCashName: state.vodafoneCashName,
     vodafoneCashUpdatedAt: state.vodafoneCashUpdatedAt,
     lastClearedAtMs: state.lastClearedAtMs,
-    deletedOrderIds: state.deletedOrderIds,
     timestamp: Date.now(),
   })}\n\n`;
 
@@ -184,11 +187,8 @@ async function startServer() {
         deliveryUpdatedAt: state.deliveryUpdatedAt,
         isSyrianMenuEnabled: state.isSyrianMenuEnabled,
         syrianMenuUpdatedAt: state.syrianMenuUpdatedAt,
-        vodafoneCashNumber: state.vodafoneCashNumber,
-        vodafoneCashName: state.vodafoneCashName,
         vodafoneCashUpdatedAt: state.vodafoneCashUpdatedAt,
         lastClearedAtMs: state.lastClearedAtMs,
-        deletedOrderIds: state.deletedOrderIds,
       })}\n\n`
     );
     sseClients.add(res);
@@ -199,7 +199,8 @@ async function startServer() {
   });
 
   // GET /api/orders
-  app.get('/api/orders', (req, res) => {
+  app.get('/api/orders', async (req, res) => {
+    await pullSharedSnapshotToDisk();
     const result = handleGetOrdersRequest({
       query: req.query as Record<string, string | string[] | undefined>,
       headers: req.headers,
@@ -209,28 +210,37 @@ async function startServer() {
   });
 
   // POST /api/orders
-  app.post('/api/orders', (req, res) => {
+  app.post('/api/orders', async (req, res) => {
+    await pullSharedSnapshotToDisk();
     const result = handleCreateOrderRequest({
       body: (req.body || {}) as Record<string, unknown>,
       headers: req.headers,
       options: handlerOptions,
     });
+    if (result.status >= 200 && result.status < 300) {
+      await pushDiskSnapshotToSharedKv();
+    }
     res.status(result.status).json(result.body);
   });
 
   // PATCH /api/orders/:id
-  app.patch('/api/orders/:id', (req, res) => {
+  app.patch('/api/orders/:id', async (req, res) => {
+    await pullSharedSnapshotToDisk();
     const result = handlePatchOrderRequest({
       id: String(req.params.id || ''),
       body: (req.body || {}) as Record<string, unknown>,
       headers: req.headers,
       options: handlerOptions,
     });
+    if (result.status >= 200 && result.status < 300) {
+      await pushDiskSnapshotToSharedKv();
+    }
     res.status(result.status).json(result.body);
   });
 
   // DELETE /api/orders/:id
-  app.delete('/api/orders/:id', (req, res) => {
+  app.delete('/api/orders/:id', async (req, res) => {
+    await pullSharedSnapshotToDisk();
     const result = handleDeleteOrderRequest({
       id: String(req.params.id || ''),
       query: req.query as Record<string, string | string[] | undefined>,
@@ -238,11 +248,15 @@ async function startServer() {
       headers: req.headers,
       options: handlerOptions,
     });
+    if (result.status >= 200 && result.status < 300) {
+      await pushDiskSnapshotToSharedKv();
+    }
     res.status(result.status).json(result.body);
   });
 
   // POST /api/orders/:action (student-payment + authenticated supervisor actions)
-  app.post('/api/orders/:action', (req, res) => {
+  app.post('/api/orders/:action', async (req, res) => {
+    await pullSharedSnapshotToDisk();
     const body = { ...(req.body || {}) } as Record<string, unknown>;
     if (Array.isArray(body.subscriptions)) {
       mergeIncomingSubscriptionsList(body.subscriptions);
@@ -253,6 +267,9 @@ async function startServer() {
       headers: req.headers,
       options: handlerOptions,
     });
+    if (result.status >= 200 && result.status < 300) {
+      await pushDiskSnapshotToSharedKv();
+    }
     if (result.status === 200 && (req.params.action === 'lock' || req.params.action === 'session-status')) {
       const totalSubs = loadPushSubscriptions().length;
       res.status(200).json({ ...result.body, notifiedCount: totalSubs });
@@ -261,199 +278,23 @@ async function startServer() {
     res.status(result.status).json(result.body);
   });
 
-  // POST /api/auth/send-otp
+  // POST /api/auth/send-otp (strictly server-generated OTP code + hashed storage)
   app.post('/api/auth/send-otp', async (req, res) => {
-    try {
-      const emailCheck = validateEmailInput(String(req.body?.email || ''));
-      if (!emailCheck.valid) {
-        res.status(400).json({ ok: false, error: emailCheck.errorAr || 'يرجى إدخال بريد إلكتروني صحيح' });
-        return;
-      }
-      const email = emailCheck.sanitized;
-      const name = sanitizeTextInput(String(req.body?.name || ''), 60);
-      const room = sanitizeTextInput(String(req.body?.room || ''), 30);
-      const sub = req.body?.subscription as webpush.PushSubscription | undefined;
-      const sendViaServerProxy = Boolean(req.body?.sendViaServerProxy);
-
-      const otpStore = loadOtpStoreMap();
-      const existing = otpStore[email];
-      const now = Date.now();
-      if (existing && now - existing.lastSentAt < OTP_RESEND_COOLDOWN_SECONDS * 1000) {
-        const remainingSec = Math.ceil((OTP_RESEND_COOLDOWN_SECONDS * 1000 - (now - existing.lastSentAt)) / 1000);
-        res.status(429).json({
-          ok: false,
-          error: `يرجى الانتظار ${remainingSec} ثانية قبل طلب إرسال كود جديد.`,
-          cooldownRemainingSeconds: remainingSec,
-        });
-        return;
-      }
-
-      const requestedCode = String(req.body?.code || '').trim();
-      const code = /^\d{6}$/.test(requestedCode)
-        ? requestedCode
-        : Math.floor(100000 + Math.random() * 900000).toString();
-      const requestedExpiresAt = Number(req.body?.expiresAt);
-      const expiresAt =
-        Number.isFinite(requestedExpiresAt) && requestedExpiresAt > now
-          ? requestedExpiresAt
-          : now + OTP_EXPIRY_MS;
-      const time =
-        String(req.body?.time || '').trim() ||
-        new Date(expiresAt).toLocaleTimeString('en-US', {
-          hour: '2-digit',
-          minute: '2-digit',
-        });
-
-      if (sendViaServerProxy) {
-        const serviceId =
-          (process.env.VITE_EMAILJS_SERVICE_ID || process.env.EMAILJS_SERVICE_ID || '').trim() ||
-          'service_740ewfp';
-        const templateId =
-          (process.env.VITE_EMAILJS_TEMPLATE_ID || process.env.EMAILJS_TEMPLATE_ID || '').trim() ||
-          'template_dzloey5';
-        const publicKey =
-          (process.env.VITE_EMAILJS_PUBLIC_KEY || process.env.EMAILJS_PUBLIC_KEY || '').trim() ||
-          '_SN178QkGFdMU8a4u';
-
-        const effectiveOrigin =
-          (typeof req.headers.origin === 'string' && req.headers.origin) ||
-          (req.headers.host ? `https://${req.headers.host}` : 'https://localhost');
-
-        const emailJsResp = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Origin: effectiveOrigin,
-            Referer: `${effectiveOrigin}/`,
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          },
-          body: JSON.stringify({
-            lib_version: '5.0.3',
-            user_id: publicKey,
-            service_id: serviceId,
-            template_id: templateId,
-            template_params: {
-              email,
-              passcode: code,
-              time,
-            },
-          }),
-        });
-
-        const respText = await emailJsResp.text().catch(() => '');
-        if (!emailJsResp.ok) {
-          res.status(emailJsResp.status >= 400 ? emailJsResp.status : 502).json({
-            ok: false,
-            emailSent: false,
-            status: emailJsResp.status,
-            error: respText || 'تعذر إرسال رمز التحقق عبر EmailJS.',
-          });
-          return;
-        }
-      }
-
-      otpStore[email] = {
-        code,
-        email,
-        name,
-        room,
-        expiresAt,
-        lastSentAt: now,
-      };
-      saveOtpStoreMap(otpStore);
-
-      if (sub && sub.endpoint) {
-        ensureVapidConfigured();
-        mergeIncomingSubscriptionsList([sub]);
-        const pushPayload = JSON.stringify({
-          locked: false,
-          title: `📩 رسالة تأكيد البريد (${email})`,
-          body: `رمز التحقق (OTP) للدخول إلى طلبات السكن هو: ${code}`,
-          timestamp: Date.now(),
-        });
-        webpush.sendNotification(sub, pushPayload, { urgency: 'high', TTL: 300 }).catch(() => {});
-      }
-
-      res.json({
-        ok: true,
-        emailSent: true,
-        provider: sendViaServerProxy ? 'emailjs-proxy' : 'emailjs',
-        email,
-        expiresAt,
-        cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
-        subject: 'رمز التحقق من البريد — طلبات السكن STEM EL ARISH',
-      });
-    } catch {
-      res.status(500).json({ ok: false, emailSent: false, error: 'حدث خطأ أثناء إرسال رمز التحقق.' });
-    }
+    const result = await handleSendOtpRequest({
+      body: (req.body || {}) as Record<string, unknown>,
+      headers: req.headers,
+      runtimeDir: DEFAULT_RUNTIME_DATA_DIR,
+    });
+    res.status(result.status).json(result.body);
   });
 
-  // POST /api/auth/verify-otp
+  // POST /api/auth/verify-otp (constant-time hash check + signed student session token)
   app.post('/api/auth/verify-otp', (req, res) => {
-    const email = sanitizeTextInput(String(req.body?.email || ''), 120).toLowerCase();
-    const code = sanitizeTextInput(String(req.body?.code || ''), 10);
-
-    if (!email || !code) {
-      res.status(400).json({ ok: false, error: 'بيانات التحقق غير مكتملة' });
-      return;
-    }
-
-    const now = Date.now();
-    const attemptMap = loadOtpAttemptMap();
-    const attemptState = attemptMap[email] || { failedAttempts: 0, lockoutUntilMs: 0 };
-    if (attemptState.lockoutUntilMs > now) {
-      const remainingSec = Math.ceil((attemptState.lockoutUntilMs - now) / 1000);
-      res.status(429).json({
-        ok: false,
-        error: `تم إيقاف المحاولة مؤقتاً بعد عدة محاولات خاطئة. يرجى الانتظار ${remainingSec} ثانية.`,
-      });
-      return;
-    }
-
-    const otpStore = loadOtpStoreMap();
-    const record = otpStore[email];
-    if (!record) {
-      res.status(400).json({ ok: false, error: 'لم يتم العثور على كود نشط — اضغط إعادة إرسال الكود' });
-      return;
-    }
-
-    if (now > record.expiresAt) {
-      delete otpStore[email];
-      saveOtpStoreMap(otpStore);
-      res.status(400).json({ ok: false, error: 'انتهت صلاحية كود التحقق (15 دقيقة) — اضغط إعادة إرسال الكود' });
-      return;
-    }
-
-    if (record.code !== code) {
-      const nextRate = evaluateAttemptRateLimit(
-        attemptState.failedAttempts,
-        attemptState.lockoutUntilMs,
-        now
-      );
-      attemptMap[email] = {
-        failedAttempts: nextRate.nextFailedAttempts,
-        lockoutUntilMs: nextRate.nextLockedUntilMs,
-      };
-      saveOtpAttemptMap(attemptMap);
-      res.status(nextRate.isLocked ? 429 : 400).json({
-        ok: false,
-        error: nextRate.errorAr || 'رمز التحقق غير صحيح',
-      });
-      return;
-    }
-
-    delete otpStore[email];
-    delete attemptMap[email];
-    saveOtpStoreMap(otpStore);
-    saveOtpAttemptMap(attemptMap);
-    res.json({
-      ok: true,
-      verified: true,
-      email: record.email,
-      name: record.name,
-      room: record.room,
+    const result = handleVerifyOtpRequest({
+      body: (req.body || {}) as Record<string, unknown>,
+      runtimeDir: DEFAULT_RUNTIME_DATA_DIR,
     });
+    res.status(result.status).json(result.body);
   });
 
   // POST /api/auth/verify-master-otp
@@ -514,9 +355,24 @@ async function startServer() {
       saveOtpStoreMap(otpStore);
     }
     saveOtpAttemptMap(attemptMap);
+    const requestedDeviceId = sanitizeTextInput(String(req.body?.deviceId || ''), 160).trim();
+    const requestedName = sanitizeTextInput(String(req.body?.name || ''), 60).trim();
+    const requestedRoom = sanitizeTextInput(String(req.body?.room || ''), 30).trim();
+    const studentSession = rawEmail
+      ? signStudentSessionToken({
+          email: rawEmail,
+          name: requestedName,
+          room: requestedRoom,
+          deviceId: requestedDeviceId || `master_${Date.now()}`,
+          runtimeDir: DEFAULT_RUNTIME_DATA_DIR,
+          nowMs: now,
+        })
+      : null;
+
     res.json({
       ok: true,
       verified: true,
+      ...(studentSession ? { token: studentSession.token, expiresAt: studentSession.expiresAt } : {}),
     });
   });
 

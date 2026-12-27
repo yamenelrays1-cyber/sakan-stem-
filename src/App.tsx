@@ -23,6 +23,8 @@ import {
   countSandwichesAndSauces,
   shouldApplyRemoteToggleUpdate,
   filterOrdersAfterClearEpoch,
+  clampClearEpochMs,
+  resolveEffectiveClearEpoch,
   mergeDraftItemIntoCart,
   prepareOrdersForSupervisorSubmission,
   reconcileMasterOrdersFromServer,
@@ -83,6 +85,7 @@ const STUDENT_SENT_ORDERS_KEY = 'sakan_student_sent_orders_v1';
 const MASTER_ALL_ORDERS_KEY = 'sakan_master_all_orders_v1';
 const SUPERVISOR_CLEAR_EPOCH_KEY = 'sakan_supervisor_clear_epoch_v1';
 const DELETED_ORDER_IDS_KEY = 'sakan_deleted_order_ids_v1';
+const STUDENT_AUTH_TOKEN_KEY = 'sakan_student_auth_token_v1';
 
 function readStoredOrdersList(storageKey: string): RoommateOrderItem[] {
   try {
@@ -98,7 +101,12 @@ function readStoredOrdersList(storageKey: string): RoommateOrderItem[] {
 function readStoredClearEpoch(): number {
   try {
     const v = Number(localStorage.getItem(SUPERVISOR_CLEAR_EPOCH_KEY));
-    return Number.isFinite(v) && v > 0 ? v : 0;
+    if (!Number.isFinite(v) || v <= 0) return 0;
+    const clamped = clampClearEpochMs(v, Date.now());
+    if (clamped !== v) {
+      localStorage.setItem(SUPERVISOR_CLEAR_EPOCH_KEY, String(clamped));
+    }
+    return clamped;
   } catch {
     return 0;
   }
@@ -323,6 +331,16 @@ export default function App() {
   const [supervisorToken, setSupervisorToken] = useState<string | null>(null);
   const supervisorTokenRef = useRef<string | null>(null);
   supervisorTokenRef.current = supervisorToken;
+  const [studentToken, setStudentToken] = useState<string | null>(() => {
+    try {
+      const saved = localStorage.getItem(STUDENT_AUTH_TOKEN_KEY);
+      return saved && saved.trim() ? saved.trim() : null;
+    } catch {
+      return null;
+    }
+  });
+  const studentTokenRef = useRef<string | null>(studentToken);
+  studentTokenRef.current = studentToken;
   const [isSupervisorAuthLoading, setIsSupervisorAuthLoading] = useState(false);
   const [sessionStatus, setSessionStatus] = useState<SessionStatus>('open');
   const [isOrdersLocked, setIsOrdersLocked] = useState(false);
@@ -1089,6 +1107,11 @@ export default function App() {
     return token ? { Authorization: `Bearer ${token}` } : {};
   }, []);
 
+  const getStudentOrSupervisorAuthHeaders = useCallback((): Record<string, string> => {
+    const token = supervisorTokenRef.current || studentTokenRef.current;
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }, []);
+
   const handleSupervisorUnauthorized = useCallback(() => {
     clearSupervisorSession();
     setPasscodeError('انتهت جلسة المشرف — يرجى إدخال باسورد المشرف مرة أخرى.');
@@ -1099,19 +1122,40 @@ export default function App() {
     const seq = ++studentFetchSeqRef.current;
     const fetchStartedAtMs = Date.now();
     try {
-      const res = await fetch(`/api/orders?mode=student&deviceId=${encodeURIComponent(deviceId)}`);
+      const res = await fetch(`/api/orders?mode=student&deviceId=${encodeURIComponent(deviceId)}`, {
+        headers: {
+          ...getStudentOrSupervisorAuthHeaders(),
+        },
+      });
       if (seq !== studentFetchSeqRef.current) return;
       if (res.ok) {
         const data = await res.json();
         if (seq !== studentFetchSeqRef.current) return;
-        if (typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0) {
-          applyClearEpoch(data.lastClearedAtMs);
+        const serverEpoch =
+          typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs >= 0
+            ? data.lastClearedAtMs
+            : 0;
+        const effectiveEpoch = resolveEffectiveClearEpoch({
+          localEpochMs: lastClearedAtMsRef.current,
+          serverEpochMs: serverEpoch,
+          serverHasActiveOrders: Array.isArray(data.orders) && data.orders.length > 0,
+        });
+        if (effectiveEpoch > lastClearedAtMsRef.current) {
+          applyClearEpoch(effectiveEpoch);
+        } else if (effectiveEpoch < lastClearedAtMsRef.current) {
+          lastClearedAtMsRef.current = effectiveEpoch;
+          setLastClearedAtMs(effectiveEpoch);
+          try {
+            if (effectiveEpoch > 0) {
+              localStorage.setItem(SUPERVISOR_CLEAR_EPOCH_KEY, String(effectiveEpoch));
+            } else {
+              localStorage.removeItem(SUPERVISOR_CLEAR_EPOCH_KEY);
+            }
+          } catch {
+            // ignore
+          }
         }
         const serverDeletedIds = syncDeletedIdsFromServer(data.deletedOrderIds);
-        const effectiveEpoch = Math.max(
-          lastClearedAtMsRef.current,
-          typeof data.lastClearedAtMs === 'number' ? data.lastClearedAtMs : 0
-        );
         const latestLocalWriteMs = Math.max(
           lastLocalStudentOrdersWriteMsRef.current,
           lastLocalMasterOrdersWriteMsRef.current
@@ -1186,6 +1230,7 @@ export default function App() {
     }
   }, [
     deviceId,
+    getStudentOrSupervisorAuthHeaders,
     applyClearEpoch,
     syncDeletedIdsFromServer,
     persistSentVault,
@@ -1215,14 +1260,32 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         if (seq !== masterFetchSeqRef.current) return;
-        if (typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0) {
-          applyClearEpoch(data.lastClearedAtMs);
+        const serverEpoch =
+          typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs >= 0
+            ? data.lastClearedAtMs
+            : 0;
+        const effectiveEpoch = resolveEffectiveClearEpoch({
+          localEpochMs: lastClearedAtMsRef.current,
+          serverEpochMs: serverEpoch,
+          serverHasActiveOrders: Array.isArray(data.orders) && data.orders.length > 0,
+        });
+        if (effectiveEpoch > lastClearedAtMsRef.current) {
+          applyClearEpoch(effectiveEpoch);
+        } else if (effectiveEpoch < lastClearedAtMsRef.current) {
+          lastClearedAtMsRef.current = effectiveEpoch;
+          setLastClearedAtMs(effectiveEpoch);
+          lastMasterOrdersUpdatedAtRef.current = 0;
+          try {
+            if (effectiveEpoch > 0) {
+              localStorage.setItem(SUPERVISOR_CLEAR_EPOCH_KEY, String(effectiveEpoch));
+            } else {
+              localStorage.removeItem(SUPERVISOR_CLEAR_EPOCH_KEY);
+            }
+          } catch {
+            // ignore
+          }
         }
         const serverDeletedIds = syncDeletedIdsFromServer(data.deletedOrderIds);
-        const effectiveEpoch = Math.max(
-          lastClearedAtMsRef.current,
-          typeof data.lastClearedAtMs === 'number' ? data.lastClearedAtMs : 0
-        );
         const isStaleComparedToLocalWrite =
           fetchStartedAtMs < lastLocalMasterOrdersWriteMsRef.current;
         if (Array.isArray(data.orders) && !isStaleComparedToLocalWrite) {
@@ -1418,6 +1481,8 @@ export default function App() {
             typeof parsed.syrianMenuUpdatedAt === 'number' ? parsed.syrianMenuUpdatedAt : 0
           );
         }
+        const incomingVodafoneUpdatedAt =
+          typeof parsed.vodafoneCashUpdatedAt === 'number' ? parsed.vodafoneCashUpdatedAt : 0;
         if (
           typeof parsed.vodafoneCashNumber === 'string' ||
           typeof parsed.vodafoneCashName === 'string'
@@ -1425,9 +1490,12 @@ export default function App() {
           applyIncomingVodafoneCashState(
             typeof parsed.vodafoneCashNumber === 'string' ? parsed.vodafoneCashNumber : '',
             typeof parsed.vodafoneCashName === 'string' ? parsed.vodafoneCashName : '',
-            typeof parsed.vodafoneCashUpdatedAt === 'number' ? parsed.vodafoneCashUpdatedAt : 0
+            incomingVodafoneUpdatedAt
           );
         }
+        const isVodafoneUpdatedNotice =
+          parsed.type === 'vodafone_cash:changed' ||
+          incomingVodafoneUpdatedAt > lastVodafoneUpdatedAtMsRef.current;
         const isConnectedWithNewOrders =
           parsed.type === 'connected' &&
           Boolean(parsed.hasPersistedOrdersMutation) &&
@@ -1436,6 +1504,7 @@ export default function App() {
         if (
           parsed.type === 'orders:updated' ||
           parsed.type === 'orders:cleared' ||
+          isVodafoneUpdatedNotice ||
           isConnectedWithNewOrders
         ) {
           void fetchMyPhoneOrders();
@@ -1500,7 +1569,9 @@ export default function App() {
   const handleSaveStudentProfileAndEnter = (
     name: string,
     room: DormRoom,
-    email: string = 'student@sakan.local'
+    email: string = 'student@sakan.local',
+    incomingStudentToken?: string,
+    serverDeviceId?: string
   ) => {
     const profileValidation = validateStudentProfileInput(name, room);
     if (!profileValidation.valid) {
@@ -1514,7 +1585,21 @@ export default function App() {
       (normalizeArabicItemName(trimmedName) || trimmedName) !==
         (normalizeArabicItemName(savedStudentName) || savedStudentName.trim()) ||
       normalizedRoom !== savedStudentRoom;
-    const nextDeviceId = computeProfileDeviceId(trimmedName, normalizedRoom);
+    const nextDeviceId =
+      serverDeviceId && serverDeviceId.trim()
+        ? sanitizeTextInput(serverDeviceId, 160)
+        : computeProfileDeviceId(trimmedName, normalizedRoom);
+
+    if (incomingStudentToken && incomingStudentToken.trim()) {
+      const cleanToken = incomingStudentToken.trim();
+      studentTokenRef.current = cleanToken;
+      setStudentToken(cleanToken);
+      try {
+        localStorage.setItem(STUDENT_AUTH_TOKEN_KEY, cleanToken);
+      } catch {
+        // ignore
+      }
+    }
 
     try {
       localStorage.setItem(SAVED_STUDENT_NAME_KEY, trimmedName);
@@ -1531,7 +1616,7 @@ export default function App() {
       // ignore
     }
 
-    if (isProfileChanged) {
+    if (isProfileChanged || nextDeviceId !== deviceId) {
       setDeviceId(nextDeviceId);
       setMyStudentOrders([]);
       setStudentPreparedInput('');
@@ -1580,6 +1665,7 @@ export default function App() {
       localStorage.removeItem(SAVED_STUDENT_ROOM_KEY);
       localStorage.removeItem(SAVED_STUDENT_EMAIL_KEY);
       localStorage.removeItem(SAVED_STUDENT_PASSWORD_KEY);
+      localStorage.removeItem(STUDENT_AUTH_TOKEN_KEY);
     } catch {
       // ignore
     }
@@ -1589,6 +1675,8 @@ export default function App() {
         headers: getSupervisorAuthHeaders(),
       }).catch(() => {});
     }
+    studentTokenRef.current = null;
+    setStudentToken(null);
     setSavedStudentName('');
     setSavedStudentRoom('');
     setSavedStudentEmail('');
@@ -1843,7 +1931,10 @@ export default function App() {
       try {
         await fetch('/api/orders/student-payment', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...getStudentOrSupervisorAuthHeaders(),
+          },
           body: JSON.stringify({
             deviceId,
             paymentMethod: nextMethod,
@@ -1854,7 +1945,14 @@ export default function App() {
         // ignore network error
       }
     },
-    [deviceId, myEffectiveDeliveryFee, isCurrentStudentDeliveryExempt, firebaseOptedIn, persistSentVault]
+    [
+      deviceId,
+      myEffectiveDeliveryFee,
+      isCurrentStudentDeliveryExempt,
+      firebaseOptedIn,
+      persistSentVault,
+      getStudentOrSupervisorAuthHeaders,
+    ]
   );
 
   // Adding an item in OrderFormCard saves ONLY to local draft cart (never sent to Supervisor until clicking "إرسال الطلب للمشرف")
@@ -1958,7 +2056,10 @@ export default function App() {
 
       const res = await fetch('/api/orders/batch', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getStudentOrSupervisorAuthHeaders(),
+        },
         body: JSON.stringify({
           deviceId,
           orders: finalOrders,
@@ -1975,6 +2076,12 @@ export default function App() {
       };
 
       if (!res.ok) {
+        if (res.status === 401) {
+          setSubmitOrderError(
+            'انتهت صلاحية جلسة التحقق — يرجى تسجيل الخروج وتأكيد بريدك الإلكتروني مرة أخرى لحماية حسابك.'
+          );
+          return;
+        }
         setSubmitOrderError(
           data.error ||
             'تعذر وصول الطلب للمشرف — لم يتم مسح طلباتك من المسودة، تأكد من البيانات أو حاول مرة أخرى.'
@@ -2096,17 +2203,22 @@ export default function App() {
     }
 
     try {
-      await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
+      const patchRes = await fetch(`/api/orders/${encodeURIComponent(orderId)}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(isSupervisor ? getSupervisorAuthHeaders() : {}),
+          ...(isSupervisor ? getSupervisorAuthHeaders() : getStudentOrSupervisorAuthHeaders()),
         },
         body: JSON.stringify({
           deviceId,
           quantity: clamped,
         }),
       });
+      if (!isSupervisor && patchRes.status === 401) {
+        setSubmitOrderError(
+          'انتهت صلاحية جلسة التحقق — يرجى تسجيل الخروج وتأكيد بريدك الإلكتروني مرة أخرى لحماية حسابك.'
+        );
+      }
     } catch {
       // ignore
     }
@@ -2615,12 +2727,18 @@ export default function App() {
         {
           method: 'DELETE',
           headers: {
-            ...(isSupervisor ? getSupervisorAuthHeaders() : {}),
+            ...(isSupervisor ? getSupervisorAuthHeaders() : getStudentOrSupervisorAuthHeaders()),
           },
         }
       );
       if (isSupervisor && res.status === 401) {
         handleSupervisorUnauthorized();
+        return;
+      }
+      if (!isSupervisor && res.status === 401) {
+        setSubmitOrderError(
+          'انتهت صلاحية جلسة التحقق — يرجى تسجيل الخروج وتأكيد بريدك الإلكتروني مرة أخرى لحماية حسابك.'
+        );
         return;
       }
       if (res.ok) {
@@ -2983,7 +3101,6 @@ export default function App() {
       void firebaseModuleRef.current.updateSessionStatusInFirestore('open');
     }
 
-    applyClearEpoch(clearedAtMs);
     persistMasterOrders([]);
     setFirestoreMasterOrders([]);
     setMyStudentOrders([]);
@@ -3018,12 +3135,16 @@ export default function App() {
       }
       if (res.ok) {
         const data = (await res.json().catch(() => ({}))) as { lastClearedAtMs?: number };
-        if (typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0) {
-          applyClearEpoch(data.lastClearedAtMs);
-        }
+        const authoritativeEpoch =
+          typeof data.lastClearedAtMs === 'number' && data.lastClearedAtMs > 0
+            ? data.lastClearedAtMs
+            : clampClearEpochMs(clearedAtMs);
+        applyClearEpoch(authoritativeEpoch);
+      } else {
+        applyClearEpoch(clampClearEpochMs(clearedAtMs));
       }
     } catch {
-      // ignore
+      applyClearEpoch(clampClearEpochMs(clearedAtMs));
     }
     setStatusBanner('تم مسح القائمة لبدء أوردر جديد (الحالة: مفتوح).');
   };
@@ -3172,6 +3293,7 @@ export default function App() {
             initialName={savedStudentName}
             initialRoom={savedStudentRoom}
             initialEmail={savedStudentEmail}
+            resolveStudentDeviceId={computeProfileDeviceId}
             onSaveStudentProfileAndEnter={handleSaveStudentProfileAndEnter}
             onEnterEdition={handleSelectEdition}
             onOpenInstallModal={() => setIsInstallModalOpen(true)}

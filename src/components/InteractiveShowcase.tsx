@@ -393,8 +393,16 @@ export const OtpVerificationCardDemo: React.FC<{
         now
       );
 
-      if (check.valid) {
+      if (check.valid && enforceExpectedMatch) {
         markOtpVerified(code);
+        return;
+      }
+
+      if (check.expired || (activeExpiresAt > 0 && now > activeExpiresAt)) {
+        setErrorMsg(
+          check.errorAr ||
+            `انتهت صلاحية كود التحقق (${OTP_EXPIRY_MINUTES} دقيقة) — يرجى الضغط على إعادة إرسال الكود.`
+        );
         return;
       }
 

@@ -80,11 +80,8 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
         deliveryUpdatedAt: state.deliveryUpdatedAt,
         isSyrianMenuEnabled: state.isSyrianMenuEnabled,
         syrianMenuUpdatedAt: state.syrianMenuUpdatedAt,
-        vodafoneCashNumber: state.vodafoneCashNumber,
-        vodafoneCashName: state.vodafoneCashName,
         vodafoneCashUpdatedAt: state.vodafoneCashUpdatedAt,
         lastClearedAtMs: state.lastClearedAtMs,
-        deletedOrderIds: state.deletedOrderIds,
       })}\n\n`;
     res.status(200).send(payload);
     return;
