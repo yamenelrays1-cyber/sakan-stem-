@@ -2,6 +2,7 @@ import type webpush from 'web-push';
 import {
   loadFullAppState,
   loadPushSubscriptions,
+  loadStudentAccountsMap,
   savePersistedClearEpoch,
   savePersistedDeletedIds,
   savePersistedDeliveryState,
@@ -11,11 +12,14 @@ import {
   savePersistedSyrianMenuState,
   savePersistedVodafoneCashState,
   savePushSubscriptions,
+  saveStudentAccountsMap,
   type PersistedAppState,
+  type StoredStudentAccountRecord,
 } from './ordersStore.ts';
 import { DEFAULT_RUNTIME_DATA_DIR } from './supervisorAuth.ts';
 
 const SHARED_SNAPSHOT_KEY = 'sakan:shared:snapshot:v1';
+const SHARED_STUDENT_ACCOUNTS_KEY = 'sakan:shared:student-accounts:v1';
 
 interface SharedKvConfig {
   url: string;
@@ -264,6 +268,77 @@ export async function pushDiskSnapshotToSharedKv(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(['SET', SHARED_SNAPSHOT_KEY, JSON.stringify(snapshot)]),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function pullStudentAccountsFromKv(
+  runtimeDir: string = DEFAULT_RUNTIME_DATA_DIR
+): Promise<boolean> {
+  const cfg = getSharedKvConfig();
+  if (!cfg) return false;
+
+  try {
+    const res = await fetchWithTimeout(
+      `${cfg.url}/get/${encodeURIComponent(SHARED_STUDENT_ACCOUNTS_KEY)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+        },
+      }
+    );
+    if (!res.ok) return false;
+    const payload = (await res.json()) as { result?: string | null };
+    if (!payload || typeof payload.result !== 'string' || !payload.result.trim()) {
+      return false;
+    }
+
+    const remote = JSON.parse(payload.result) as Record<string, StoredStudentAccountRecord>;
+    if (!remote || typeof remote !== 'object' || Array.isArray(remote)) return false;
+
+    const local = loadStudentAccountsMap(runtimeDir);
+    const merged: Record<string, StoredStudentAccountRecord> = { ...local };
+    for (const [email, rec] of Object.entries(remote)) {
+      if (
+        !rec ||
+        typeof rec !== 'object' ||
+        typeof rec.email !== 'string' ||
+        typeof rec.salt !== 'string' ||
+        typeof rec.hash !== 'string'
+      ) {
+        continue;
+      }
+      const existing = merged[email];
+      if (!existing || (Number(rec.updatedAt) || 0) >= (Number(existing.updatedAt) || 0)) {
+        merged[email] = rec;
+      }
+    }
+    saveStudentAccountsMap(merged, runtimeDir);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function pushStudentAccountsToKv(
+  runtimeDir: string = DEFAULT_RUNTIME_DATA_DIR
+): Promise<boolean> {
+  const cfg = getSharedKvConfig();
+  if (!cfg) return false;
+
+  try {
+    const accounts = loadStudentAccountsMap(runtimeDir);
+    const res = await fetchWithTimeout(cfg.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(['SET', SHARED_STUDENT_ACCOUNTS_KEY, JSON.stringify(accounts)]),
     });
     return res.ok;
   } catch {

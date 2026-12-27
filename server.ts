@@ -27,6 +27,10 @@ import {
   handleVerifyOtpRequest,
 } from './src/server/otpService.ts';
 import {
+  handlePasswordLoginRequest,
+  handleSetStudentPasswordRequest,
+} from './src/server/studentSessionService.ts';
+import {
   loadFullAppState,
   loadOtpAttemptMap,
   loadOtpStoreMap,
@@ -51,7 +55,9 @@ import {
 } from './src/server/ordersHandler.ts';
 import {
   pullSharedSnapshotToDisk,
+  pullStudentAccountsFromKv,
   pushDiskSnapshotToSharedKv,
+  pushStudentAccountsToKv,
 } from './src/server/sharedKvStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -291,6 +297,30 @@ async function startServer() {
   // POST /api/auth/verify-otp (constant-time hash check + signed student session token)
   app.post('/api/auth/verify-otp', (req, res) => {
     const result = handleVerifyOtpRequest({
+      body: (req.body || {}) as Record<string, unknown>,
+      runtimeDir: DEFAULT_RUNTIME_DATA_DIR,
+    });
+    res.status(result.status).json(result.body);
+  });
+
+  // POST /api/auth/set-password (OTP-verified student saves server-side scrypt hash)
+  app.post('/api/auth/set-password', async (req, res) => {
+    await pullStudentAccountsFromKv();
+    const result = handleSetStudentPasswordRequest({
+      body: (req.body || {}) as Record<string, unknown>,
+      headers: req.headers,
+      runtimeDir: DEFAULT_RUNTIME_DATA_DIR,
+    });
+    if (result.status >= 200 && result.status < 300) {
+      await pushStudentAccountsToKv();
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  // POST /api/auth/password-login (verifies password strictly against server-stored scrypt hash)
+  app.post('/api/auth/password-login', async (req, res) => {
+    await pullStudentAccountsFromKv();
+    const result = handlePasswordLoginRequest({
       body: (req.body || {}) as Record<string, unknown>,
       runtimeDir: DEFAULT_RUNTIME_DATA_DIR,
     });

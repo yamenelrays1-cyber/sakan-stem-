@@ -1599,6 +1599,14 @@ export default function App() {
       } catch {
         // ignore
       }
+    } else if (isProfileChanged || nextDeviceId !== deviceId) {
+      studentTokenRef.current = null;
+      setStudentToken(null);
+      try {
+        localStorage.removeItem(STUDENT_AUTH_TOKEN_KEY);
+      } catch {
+        // ignore
+      }
     }
 
     try {
@@ -2078,7 +2086,7 @@ export default function App() {
       if (!res.ok) {
         if (res.status === 401) {
           setSubmitOrderError(
-            'انتهت صلاحية جلسة التحقق — يرجى تسجيل الخروج وتأكيد بريدك الإلكتروني مرة أخرى لحماية حسابك.'
+            'انتهت صلاحية جلسة الدخول — يرجى تسجيل الخروج والدخول مرة أخرى بالباسورد أو كود البريد الإلكتروني.'
           );
           return;
         }
@@ -2216,7 +2224,7 @@ export default function App() {
       });
       if (!isSupervisor && patchRes.status === 401) {
         setSubmitOrderError(
-          'انتهت صلاحية جلسة التحقق — يرجى تسجيل الخروج وتأكيد بريدك الإلكتروني مرة أخرى لحماية حسابك.'
+          'انتهت صلاحية جلسة الدخول — يرجى تسجيل الخروج والدخول مرة أخرى بالباسورد أو كود البريد الإلكتروني.'
         );
       }
     } catch {
@@ -2737,7 +2745,7 @@ export default function App() {
       }
       if (!isSupervisor && res.status === 401) {
         setSubmitOrderError(
-          'انتهت صلاحية جلسة التحقق — يرجى تسجيل الخروج وتأكيد بريدك الإلكتروني مرة أخرى لحماية حسابك.'
+          'انتهت صلاحية جلسة الدخول — يرجى تسجيل الخروج والدخول مرة أخرى بالباسورد أو كود البريد الإلكتروني.'
         );
         return;
       }

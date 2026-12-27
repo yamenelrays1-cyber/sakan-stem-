@@ -166,6 +166,7 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
   const [otpExpiresAt, setOtpExpiresAt] = useState<number>(0);
   const [isOtpVerifiedForReset, setIsOtpVerifiedForReset] = useState<boolean>(false);
   const [isSendingOtp, setIsSendingOtp] = useState<boolean>(false);
+  const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const verifiedStudentTokenRef = useRef<string | null>(null);
   const verifiedServerDeviceIdRef = useRef<string | null>(null);
   const verifiedStudentEmailRef = useRef<string | null>(null);
@@ -378,8 +379,8 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
     }
   };
 
-  // Complete Sign Up immediately after 4-digit OTP is verified
-  const finalizeSignUpAfterOtp = () => {
+  // Complete Sign Up immediately after OTP is verified
+  const finalizeSignUpAfterOtp = async () => {
     try {
       const emailCheck = validateEmailInput(email);
       const profileCheck = validateStudentProfileInput(name, room);
@@ -401,11 +402,26 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
         updatedAt: now,
       };
 
-      try {
-        localStorage.setItem(SAVED_STUDENT_PASSWORD_KEY, password);
-      } catch {
-        // ignore
+      // Persist scrypt-hashed password on server using the verified OTP Student Bearer token
+      if (verifiedStudentTokenRef.current && password.trim()) {
+        try {
+          await fetch('/api/auth/set-password', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${verifiedStudentTokenRef.current}`,
+            },
+            body: JSON.stringify({
+              password,
+              name: newAccount.name,
+              room: newAccount.room,
+            }),
+          });
+        } catch {
+          // Non-blocking: student still enters with their freshly issued OTP Bearer token
+        }
       }
+
       persistActiveStudentSessionToLocalStorage(newAccount);
       setAuthFailedAttempts(0);
       setAuthLockedUntilMs(0);
@@ -421,9 +437,10 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
     }
   };
 
-  // 2. Login Submit (تسجيل الدخول: يتطلب حساب مسجل بالاسم الثنائي ورقم الغرفة — ممنوع الدخول بحساب غير مسجل)
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  // 2. Login Submit (تحقق من كلمة المرور على السيرفر عبر scrypt لإصدار توكن جلسة آمن)
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLoggingIn) return;
     setSuccessNotice(null);
     setLoginNeedsSignup(false);
 
@@ -434,66 +451,108 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
       return;
     }
 
+    const emailCheck = validateEmailInput(email);
+    if (!emailCheck.valid) {
+      recordFailedAttemptAndSetError(emailCheck.errorAr || 'البريد الإلكتروني غير صالح');
+      return;
+    }
+
+    const passCheck = validatePasswordInput(password);
+    if (!passCheck.valid) {
+      recordFailedAttemptAndSetError(passCheck.errorAr || 'يرجى إدخال الباسورد (6 أحرف أو أرقام على الأقل)');
+      return;
+    }
+
+    setIsLoggingIn(true);
+    setError(null);
     try {
-      const emailCheck = validateEmailInput(email);
-      if (!emailCheck.valid) {
-        recordFailedAttemptAndSetError(emailCheck.errorAr || 'البريد الإلكتروني غير صالح');
-        return;
-      }
+      const resp = await fetch('/api/auth/password-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: emailCheck.sanitized,
+          password,
+        }),
+      });
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        email?: string;
+        name?: string;
+        room?: string;
+        deviceId?: string;
+        token?: string;
+        needsOtpVerification?: boolean;
+        error?: string;
+      } | null;
 
-      const passCheck = validatePasswordInput(password);
-      if (!passCheck.valid) {
-        recordFailedAttemptAndSetError(passCheck.errorAr || 'يرجى إدخال الباسورد (6 أحرف أو أرقام على الأقل)');
-        return;
-      }
+      if (resp.ok && data?.ok && data?.token) {
+        const accounts = loadRegisteredAccounts();
+        const existingLocal = accounts[emailCheck.sanitized];
+        const resolvedName = sanitizeTextInput(data.name || existingLocal?.name || '', 60);
+        const resolvedRoom = (normalizeDormRoomInput(data.room || existingLocal?.room || '') ||
+          existingLocal?.room ||
+          '') as DormRoom;
+        const resolvedEmail = (data.email || emailCheck.sanitized).toLowerCase();
+        const profileValid = validateStudentProfileInput(resolvedName, resolvedRoom);
 
-      const accounts = loadRegisteredAccounts();
-      const existingAccount = accounts[emailCheck.sanitized];
-
-      const loginCheck = validateLoginAccount(existingAccount, password, emailCheck.sanitized);
-      if (!loginCheck.valid || !existingAccount) {
-        if (loginCheck.needsSignup) {
-          setLoginNeedsSignup(true);
-          setError(
-            loginCheck.errorAr ||
-              'هذا البريد الإلكتروني غير مسجل بعد — يجب الضغط على "إنشاء حساب" وكتابة الاسم ثنائي ورقم الغرفة ملزماً أولاً.'
-          );
+        if (!profileValid.valid) {
+          setError('بيانات الحساب غير مكتملة — يرجى إنشاء حساب أو تأكيد بريدك الإلكتروني.');
           return;
         }
-        recordFailedAttemptAndSetError(
-          loginCheck.errorAr || 'الباسورد غير صحيح لهذا البريد الإلكتروني'
+
+        const passwordHash = hashPassword(password, resolvedEmail);
+        const activeAccount: StoredStudentAccount = {
+          email: resolvedEmail,
+          name: profileValid.sanitizedName,
+          room: profileValid.sanitizedRoom as DormRoom,
+          passwordHash,
+          createdAt: existingLocal?.createdAt || Date.now(),
+          updatedAt: Date.now(),
+        };
+
+        setAuthFailedAttempts(0);
+        setAuthLockedUntilMs(0);
+        persistActiveStudentSessionToLocalStorage(activeAccount);
+        onSaveStudentProfileAndEnter(
+          activeAccount.name,
+          activeAccount.room,
+          activeAccount.email,
+          data.token,
+          data.deviceId || undefined
         );
         return;
       }
 
-      const activeAccount: StoredStudentAccount = {
-        ...existingAccount,
-        updatedAt: Date.now(),
-      };
-
-      try {
-        localStorage.setItem(SAVED_STUDENT_PASSWORD_KEY, password);
-      } catch {
-        // ignore
+      if (resp.status === 401 && data?.needsOtpVerification) {
+        const accounts = loadRegisteredAccounts();
+        const existingLocal = accounts[emailCheck.sanitized];
+        const localCheck = validateLoginAccount(existingLocal, password, emailCheck.sanitized);
+        if (localCheck.valid && existingLocal) {
+          setError(
+            'حسابك محفوظ على هذا الجهاز فقط — اضغط "نسيت كلمة المرور؟" لتأكيد بريدك مرة واحدة وتفعيل الدخول الآمن من السيرفر.'
+          );
+          return;
+        }
+        setLoginNeedsSignup(true);
+        setError(
+          data.error ||
+            'هذا البريد الإلكتروني غير مسجل بعد — يرجى الضغط على "إنشاء حساب" وإدخال الاسم ثنائي ورقم الغرفة أولاً.'
+        );
+        return;
       }
 
-      setError(null);
-      setLoginNeedsSignup(false);
-      setAuthFailedAttempts(0);
-      setAuthLockedUntilMs(0);
-      persistActiveStudentSessionToLocalStorage(activeAccount);
-      const matchesVerifiedEmail =
-        verifiedStudentEmailRef.current === activeAccount.email &&
-        Boolean(verifiedStudentTokenRef.current);
-      onSaveStudentProfileAndEnter(
-        activeAccount.name,
-        activeAccount.room,
-        activeAccount.email,
-        matchesVerifiedEmail ? verifiedStudentTokenRef.current || undefined : undefined,
-        matchesVerifiedEmail ? verifiedServerDeviceIdRef.current || undefined : undefined
+      if (resp.status === 429) {
+        setError(data?.error || 'تم إيقاف المحاولة مؤقتاً لتجاوز عدد المحاولات المسموح.');
+        return;
+      }
+
+      recordFailedAttemptAndSetError(
+        data?.error || 'الباسورد غير صحيح لهذا البريد الإلكتروني'
       );
     } catch {
-      setError('حدث خطأ أثناء تسجيل الدخول — يرجى المحاولة مرة أخرى.');
+      setError('تعذر الاتصال بالسيرفر لتسجيل الدخول — تأكد من الاتصال وحاول مرة أخرى.');
+    } finally {
+      setIsLoggingIn(false);
     }
   };
 
@@ -550,7 +609,7 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
   };
 
   // 3B. Forgot Password Step 3: Save New Password after OTP verification
-  const handleResetPasswordSubmit = (e: React.FormEvent) => {
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
       if (!isOtpVerifiedForReset || !sentOtpCode) {
@@ -590,10 +649,29 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
         saveRegisteredAccountsMap(accounts);
       }
 
-      try {
-        localStorage.setItem(SAVED_STUDENT_PASSWORD_KEY, newPassword);
-      } catch {
-        // ignore
+      // Sync new password to server via scrypt using the OTP-verified Student Bearer token
+      if (verifiedStudentTokenRef.current) {
+        try {
+          const saveResp = await fetch('/api/auth/set-password', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${verifiedStudentTokenRef.current}`,
+            },
+            body: JSON.stringify({
+              password: newPassword,
+              name: existing?.name || name,
+              room: existing?.room || room,
+            }),
+          });
+          if (!saveResp.ok) {
+            setError('تعذر حفظ كلمة المرور الجديدة على السيرفر — يرجى المحاولة مرة أخرى.');
+            return;
+          }
+        } catch {
+          setError('تعذر الاتصال بالسيرفر لحفظ كلمة المرور الجديدة.');
+          return;
+        }
       }
 
       setNewPassword('');
@@ -1139,13 +1217,16 @@ export const EntryScreen: React.FC<EntryScreenProps> = ({
                       <button
                         id="entry-login-submit-btn"
                         type="submit"
-                        disabled={authLockoutSeconds > 0}
+                        disabled={isLoggingIn || authLockoutSeconds > 0}
+                        aria-busy={isLoggingIn}
                         tabIndex={isLitAndRaised ? 0 : -1}
                         dir="rtl"
                         className="w-full h-11 px-5 text-sm font-extrabold text-[#1c1917] bg-gradient-to-r from-[#ffe47a] via-[#ffd147] to-[#f5a623] hover:brightness-105 disabled:opacity-75 disabled:cursor-not-allowed rounded-xl shadow-[0_6px_20px_rgba(245,166,35,0.28)] transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 inline-flex items-center justify-center gap-2"
                       >
                         {authLockoutSeconds > 0 ? (
                           <span>مغلق مؤقتاً ({authLockoutSeconds} ث)</span>
+                        ) : isLoggingIn ? (
+                          <span>جارٍ تسجيل الدخول...</span>
                         ) : (
                           <span>تسجيل الدخول</span>
                         )}

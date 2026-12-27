@@ -14,6 +14,16 @@ export interface StoredOtpChallenge {
   lastSentAt: number;
 }
 
+export interface StoredStudentAccountRecord {
+  email: string;
+  name: string;
+  room: string;
+  deviceId: string;
+  salt: string;
+  hash: string;
+  updatedAt: number;
+}
+
 export interface PersistedAppState {
   orders: RoommateOrderItem[];
   ordersUpdatedAt: number;
@@ -49,6 +59,7 @@ function getPaths(runtimeDir: string = DEFAULT_RUNTIME_DATA_DIR) {
     otpStore: path.join(runtimeDir, 'otp-store.json'),
     otpAttempts: path.join(runtimeDir, 'otp-attempts.json'),
     ownerMasterOtp: path.join(runtimeDir, 'owner-master-otp.json'),
+    studentAccounts: path.join(runtimeDir, 'student-accounts.json'),
   };
 }
 
@@ -387,4 +398,31 @@ export function saveOtpAttemptMap(
   runtimeDir?: string
 ): void {
   writeJson(getPaths(runtimeDir).otpAttempts, map);
+}
+
+export function loadStudentAccountsMap(
+  runtimeDir?: string
+): Record<string, StoredStudentAccountRecord> {
+  const parsed = readJson<unknown>(getPaths(runtimeDir).studentAccounts, {});
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  return parsed as Record<string, StoredStudentAccountRecord>;
+}
+
+export function saveStudentAccountsMap(
+  map: Record<string, StoredStudentAccountRecord>,
+  runtimeDir?: string
+): void {
+  const filePath = getPaths(runtimeDir).studentAccounts;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      fs.writeFileSync(filePath, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // ignore disk errors
+    }
+  }
 }
